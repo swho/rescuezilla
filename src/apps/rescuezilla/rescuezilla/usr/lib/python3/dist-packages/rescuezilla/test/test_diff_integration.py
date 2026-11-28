@@ -1173,6 +1173,65 @@ class NeedsBhashDiscoveryTest(unittest.TestCase):
         state["/dev/nvme0n1"]["capacity"] = 2 * cap
         self.assertEqual(self.discover(self.parent, ["/dev/nvme0n1"], state, include_needs_bhash=True), [])
 
+    def test_real_parted_decorated_and_truncated_models_never_veto_valid_base(self):
+        """Regression: CombinedDriveState overwrites drive_state['model'] with parted's
+        Model (e.g. 'ATA VMware Virtual S (scsi)', 'Samsung SSD 990 PRO 1TB (nvme)',
+        'NVMe Device (nvme)'), while blkdev.list records lsblk's MODEL and integer
+        sizes like '8G'. Real backups MUST be discovered, never falsely vetoed."""
+        # Case 1: SCSI/SATA parted truncation ("ATA VMware Virtual S (scsi)") + integer size "8G"
+        vm_base = self._mk(
+            "2026-11-28-0847-img-seekzilla-sda", "sda", ["sda1", "sda2"], [],
+            blkdev=_blkdev_list_text("sda", "8G", "VMware Virtual SATA Hard Drive"), mtime=2000,
+        )
+        with open(os.path.join(vm_base, "sda-pt.parted"), "w") as fh:
+            fh.write("Model: ATA VMware Virtual S (scsi)\nDisk /dev/sda: 16777216s\n")
+        # Case 2: NVMe with parted "(nvme)" suffix
+        nvme_base = self._mk(
+            "2026-11-28-0900-img-rescuezilla-nvme0n1", "nvme0n1", ["nvme0n1p1"], [],
+            blkdev=_blkdev_list_text("nvme0n1", "931.5G", "T-CREATE TM8FPH001T"), mtime=3000,
+        )
+        # Case 3: NVMe where parted prints generic "NVMe Device (nvme)"
+        nvme1_base = self._mk(
+            "2026-11-28-0900-img-rescuezilla-nvme1n1", "nvme1n1", ["nvme1n1p1"], [],
+            blkdev=_blkdev_list_text("nvme1n1", "931.5G", "WDC WDS100T2B0C-00PXH0"), mtime=3000,
+        )
+        state = {
+            "/dev/sda": {
+                "model": "ATA VMware Virtual S (scsi)",
+                "capacity": int(8.2 * 1024**3),  # integer "8G" rounding window
+                "partitions": {"/dev/sda1": {}, "/dev/sda2": {}},
+            },
+            "/dev/nvme0n1": {
+                "model": "T-CREATE TM8FPH001T (nvme)",
+                "capacity": 1000204886016,
+                "partitions": {"/dev/nvme0n1p1": {}},
+            },
+            "/dev/nvme1n1": {
+                "model": "NVMe Device (nvme)",
+                "capacity": 1000204886016,
+                "partitions": {"/dev/nvme1n1p1": {}},
+            },
+        }
+        sda_found = self.discover(self.parent, ["/dev/sda"], state, include_needs_bhash=True)
+        self.assertEqual([c["base_dir"] for c in sda_found], [vm_base])
+        self.assertTrue(sda_found[0]["needs_bhash"])
+        self.assertFalse(sda_found[0]["device_name_drifted"])
+
+        nvme_found = self.discover(
+            self.parent, ["/dev/nvme0n1", "/dev/nvme1n1"], state, include_needs_bhash=True
+        )
+        self.assertEqual(len(nvme_found), 1)
+        self.assertEqual(
+            nvme_found[0]["base_dirs_by_drive"],
+            {"/dev/nvme0n1": nvme_base, "/dev/nvme1n1": nvme1_base},
+        )
+        self.assertTrue(nvme_found[0]["needs_bhash"])
+        self.assertFalse(nvme_found[0]["device_name_drifted"])
+        # Even without sda-pt.parted, prefix matching on stripped parted model still matches!
+        os.unlink(os.path.join(vm_base, "sda-pt.parted"))
+        sda_found_no_parted = self.discover(self.parent, ["/dev/sda"], state, include_needs_bhash=True)
+        self.assertEqual([c["base_dir"] for c in sda_found_no_parted], [vm_base])
+
 
 class DifferentialPartitionPreviewTest(unittest.TestCase):
     def setUp(self):

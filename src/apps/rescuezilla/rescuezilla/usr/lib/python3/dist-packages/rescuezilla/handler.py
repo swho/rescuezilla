@@ -140,12 +140,48 @@ def discover_compatible_base_images(
     def _norm_model(text):
         return " ".join(str(text or "").replace("\\x20", " ").split()).lower()
 
+    _GENERIC_MODELS = frozenset(
+        {
+            "",
+            "nvme device",
+            "nvme",
+            "device",
+            "disk",
+            "generic",
+            "unknown",
+            "linux device-mapper (linear)",
+            "linux device-mapper (crypt)",
+            "linux device-mapper (multipath)",
+        }
+    )
+
+    def _strip_parted_model(norm_text):
+        """Strip `parted` transport prefix/suffix (e.g. `ATA ... (scsi)`, `... (nvme)`)."""
+        s = _norm_model(norm_text)
+        s = _re.sub(
+            r"\s*\((?:scsi|nvme|virtblk|sd/mmc|loop|dm|md|xen|ide|file|virtio)\)$",
+            "",
+            s,
+        ).strip()
+        if s in _GENERIC_MODELS:
+            return ""
+        s = _re.sub(r"^(?:ata|nvme|scsi|usb|virtio)\s+", "", s).strip()
+        return "" if s in _GENERIC_MODELS else s
+
     def _parse_lsblk_size(tok):
         m = _re.match(r"^([0-9]+(?:[.,][0-9]+)?)([BKMGTPEZ]?)(?:i?B)?$", str(tok).strip())
         if not m:
             return None
+        num_str = m.group(1)
+        has_decimal = ("." in num_str) or ("," in num_str)
         unit = 1024 ** "BKMGTPEZ".index(m.group(2) or "B")
-        return float(m.group(1).replace(",", ".")) * unit, unit
+        return float(num_str.replace(",", ".")) * unit, unit, has_decimal
+
+    def _size_tolerance(info):
+        # Integer lsblk sizes (e.g. "8G", "120G", "1T") can round by up to 0.5*unit;
+        # single-decimal sizes (e.g. "931.5G", "1.8T") round by up to 0.05*unit.
+        factor = 0.06 if info.get("has_decimal") else 0.51
+        return factor * info["unit"] + 1
 
     def _read_blkdev_list(path):
         """First `disk` row of Clonezilla/Rescuezilla `blkdev.list` (lsblk table)."""
@@ -156,7 +192,14 @@ def discover_compatible_base_images(
             return None
         if not lines:
             return None
-        model_off = lines[0].find("MODEL")
+        hdr = lines[0]
+        model_off = hdr.find("MODEL")
+        model_end = None
+        if model_off >= 0:
+            after_model = hdr[model_off + len("MODEL") :]
+            m_next = _re.search(r"\s+([A-Z0-9_:-]+)", after_model)
+            if m_next:
+                model_end = model_off + len("MODEL") + m_next.start(1)
         for line in lines[1:]:
             toks = line.split()
             if len(toks) < 4 or toks[3] != "disk":
@@ -164,14 +207,39 @@ def discover_compatible_base_images(
             parsed = _parse_lsblk_size(toks[2])
             model = ""
             if model_off >= 0 and len(line) > model_off:
-                model = line[model_off:].strip()
+                model = (
+                    line[model_off:model_end].strip()
+                    if model_end is not None
+                    else line[model_off:].strip()
+                )
             return {
                 "kname": toks[0],
                 "size": parsed[0] if parsed else None,
                 "unit": parsed[1] if parsed else None,
+                "has_decimal": parsed[2] if parsed else False,
                 "model": _norm_model(model),
             }
         return None
+
+    def _read_parted_model(folder_path, entries, disks):
+        """Read `Model: ...` from `<disk>-pt.parted` (matches CombinedDriveState's parted model)."""
+        candidates = []
+        for d in disks:
+            fname = d + "-pt.parted"
+            if fname in entries:
+                candidates.append(fname)
+        for e in sorted(entries):
+            if e.endswith("-pt.parted") and e not in candidates:
+                candidates.append(e)
+        for fname in candidates:
+            try:
+                with open(_os.path.join(folder_path, fname), "r", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if line.startswith("Model:"):
+                            return _norm_model(line.split(":", 1)[1])
+            except OSError:
+                continue
+        return ""
 
     def _drive_capacity(info):
         try:
@@ -240,7 +308,7 @@ def discover_compatible_base_images(
         if "disk" in entries:
             try:
                 with open(_os.path.join(path, "disk"), "r", encoding="utf-8", errors="replace") as fh:
-                    disks = fh.read().split()
+                    disks = [_short_drive(d) for d in fh.read().split()]
             except OSError:
                 disks = []
         try:
@@ -261,24 +329,56 @@ def discover_compatible_base_images(
                 if "blkdev.list" in entries
                 else None
             )
+            folder["parted_model"] = _read_parted_model(path, entries, disks)
         folders.append(folder)
 
     all_drives = drive_state if isinstance(drive_state, dict) else {}
 
+    def _models_match(drive_model, folder):
+        """Compare CombinedDriveState model (from parted or lsblk) against backup hardware metadata.
+
+        Returns True (compatible), False (genuinely different non-generic model),
+        or None (inconclusive — missing or generic placeholder like 'NVMe Device (nvme)').
+        """
+        dm = _norm_model(drive_model)
+        if not dm:
+            return None
+        pm = folder.get("parted_model") or ""
+        lm = (folder.get("blkdev") or {}).get("model") or ""
+        if pm and dm == pm:
+            return True
+        if lm and dm == lm:
+            return True
+        dm_core = _strip_parted_model(dm)
+        if not dm_core:
+            return None
+        refs = [r for r in (_strip_parted_model(lm), _strip_parted_model(pm)) if r]
+        if not refs:
+            return None
+        for ref in refs:
+            if dm_core == ref:
+                return True
+            # parted truncates SCSI/ATA inquiry strings (e.g. "vmware virtual s"
+            # vs lsblk's "vmware virtual sata hard drive"): accept >=8-char prefix match.
+            shorter, longer = (dm_core, ref) if len(dm_core) <= len(ref) else (ref, dm_core)
+            if len(shorter) >= 8 and longer.startswith(shorter):
+                return True
+        return False
+
     def _blkdev_contradicts(folder, dk):
-        """True when blkdev.list MODEL+SIZE definitely describes a different physical disk."""
+        """True when backup hardware metadata definitely describes a different physical disk."""
         info = folder.get("blkdev") if needs_mode else None
-        if not info or not info["model"] or info["size"] is None:
+        if not info or info["size"] is None:
             return False
         dinfo = all_drives.get(dk)
         if not isinstance(dinfo, dict):
             return False
-        dmodel = _norm_model(dinfo.get("model"))
         cap = _drive_capacity(dinfo)
-        if not dmodel or cap is None:
+        if cap is None:
             return False
-        tolerance = 0.051 * info["unit"] + 1
-        return dmodel != info["model"] or abs(cap - info["size"]) > tolerance
+        if abs(cap - info["size"]) > _size_tolerance(info):
+            return True
+        return _models_match(dinfo.get("model"), folder) is False
 
     def _suffix_match(folder, dk):
         if not folder["name"].endswith("-" + shorts[dk]):
@@ -302,21 +402,23 @@ def discover_compatible_base_images(
     def _matched_partitions(folder, dk):
         return sorted(part_shorts[dk] & set(folder["bhash_parts"]))
 
-    # Hardware drift fallback (needs mode only): blkdev.list MODEL + SIZE.
+    # Hardware drift fallback (needs mode only): blkdev.list / parted MODEL + SIZE.
     def _blkdev_match(folder):
-        """The single selected drive matching the folder's blkdev.list, else None."""
+        """The single selected drive matching the folder's blkdev.list/parted metadata, else None."""
         info = folder.get("blkdev") if needs_mode else None
-        if not info or not info["model"] or info["size"] is None:
+        if not info or info["size"] is None:
             return None
-        tolerance = 0.051 * info["unit"] + 1
+        if not info["model"] and not folder.get("parted_model"):
+            return None
+        tolerance = _size_tolerance(info)
         hits = []
         for dk, dinfo in all_drives.items():
             if not isinstance(dinfo, dict):
                 continue
             cap = _drive_capacity(dinfo)
-            if cap is None or _norm_model(dinfo.get("model")) != info["model"]:
+            if cap is None or abs(cap - info["size"]) > tolerance:
                 continue
-            if abs(cap - info["size"]) <= tolerance:
+            if _models_match(dinfo.get("model"), folder) is True:
                 hits.append(dk)
         if len(hits) != 1 or hits[0] not in shorts:
             return None
@@ -2885,12 +2987,16 @@ class Handler:
             radio_row.pack_start(radio_diff, False, False, 0)
 
             hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            hbox.set_no_show_all(True)
             combobox = Gtk.ComboBoxText()
             combobox.set_hexpand(True)
             # Long folder names must never widen the window past 1280 px.
             for cell in combobox.get_cells():
                 cell.set_property("ellipsize", Pango.EllipsizeMode.END)
-            browse_button = Gtk.Button(label=_("Browse..."))
+            browse_button = Gtk.Button(label=_("Other folder..."))
+            browse_button.set_tooltip_text(
+                _("Pick a full backup base stored in a different folder")
+            )
             build_button = Gtk.Button(label=_("Build Base Index (.rzbhash)..."))
             build_button.set_tooltip_text(
                 _(
@@ -2901,6 +3007,8 @@ class Handler:
             hbox.pack_start(combobox, True, True, 0)
             hbox.pack_start(browse_button, False, False, 0)
             hbox.pack_start(build_button, False, False, 0)
+            combobox.show()
+            browse_button.show()
 
             status_label = Gtk.Label()
             status_label.set_xalign(0.0)
@@ -2919,9 +3027,6 @@ class Handler:
             scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
             scrolled.set_shadow_type(Gtk.ShadowType.IN)
             scrolled.set_min_content_height(110)
-            scrolled.set_max_content_height(136)
-            if hasattr(scrolled, "set_propagate_natural_height"):
-                scrolled.set_propagate_natural_height(True)
             scrolled.add(viewport)
             # Only shown while the Differential radio is active.
             scrolled.set_no_show_all(True)
@@ -2933,7 +3038,7 @@ class Handler:
             vbox.pack_start(status_label, False, False, 0)
             vbox.pack_start(scrolled, True, True, 0)
             frame.add(vbox)
-            container.pack_start(frame, False, False, 2)
+            container.pack_start(frame, False, True, 2)
             self._insert_before_widget(
                 container, frame, self._get_builder_object("backup_step4_when_ready_label")
             )
@@ -2944,6 +3049,8 @@ class Handler:
             browse_button.connect("clicked", self._on_differential_browse_clicked)
             build_button.connect("clicked", self._on_build_base_index_clicked)
             frame.show_all()
+            self.diff_frame = frame
+            self.diff_base_hbox = hbox
             self.diff_full_radiobutton = radio_full
             self.diff_checkbutton = radio_diff
             self.diff_base_combobox = combobox
@@ -2955,6 +3062,8 @@ class Handler:
             self._update_differential_widgets()
         except Exception:
             traceback.print_exc()
+            self.diff_frame = None
+            self.diff_base_hbox = None
             self.diff_full_radiobutton = None
             self.diff_checkbutton = None
             self.diff_base_combobox = None
@@ -2967,9 +3076,8 @@ class Handler:
     def _compact_backup_step4_labels(self):
         """Reduce the 20 px vertical padding and 15 px margins on Step 4.
 
-        Makes room for the Backup Mode frame and partition preview so the
-        entire page (including status, preview, and Back/Next buttons) fits
-        cleanly at 1280x720 (even minus titlebar and LXPanel).
+        Keeps the existing-images table spacious (expand=True) in Full mode on
+        1080p screens while still fitting cleanly at 1280x720.
         """
         for name in (
             "backup_step4_text",
@@ -3006,14 +3114,8 @@ class Handler:
                     self._diff_step4_images_scrolled = tree_scrolled
                     if hasattr(tree_scrolled, "set_margin_bottom"):
                         tree_scrolled.set_margin_bottom(4)
-                    if hasattr(tree_scrolled, "set_size_request"):
-                        tree_scrolled.set_size_request(-1, 78)
-                    container = self._get_builder_object("backup_step4_contentvbox")
-                    if container is not None and hasattr(container, "child_set_property"):
-                        try:
-                            container.child_set_property(tree_scrolled, "expand", False)
-                        except Exception:
-                            pass
+                    if hasattr(tree_scrolled, "set_min_content_height"):
+                        tree_scrolled.set_min_content_height(100)
             except Exception:
                 traceback.print_exc()
 
@@ -3233,6 +3335,9 @@ class Handler:
         building = bool(getattr(self, "diff_bhash_build_in_progress", False))
         candidates = getattr(self, "diff_base_candidates", None) or []
         candidate = self._get_selected_differential_candidate() if is_active else None
+        base_hbox = getattr(self, "diff_base_hbox", None)
+        if base_hbox is not None and hasattr(base_hbox, "set_visible"):
+            base_hbox.set_visible(is_active)
         if self.diff_base_combobox is not None:
             self.diff_base_combobox.set_sensitive(
                 is_active and len(candidates) > 0 and not building
@@ -3247,9 +3352,9 @@ class Handler:
         scrolled = getattr(self, "diff_preview_scrolled", None)
         if scrolled is not None:
             scrolled.set_visible(is_active)
-        # In Differential mode, collapse the static read-only existing-images
-        # table so the active base selector + per-partition preview occupy that
-        # space cleanly without scrolling or clipping on 1280x720 screens.
+        # In Full mode the existing-images table expands spaciously; in
+        # Differential mode it collapses so the active base selector +
+        # per-partition preview expand into that space cleanly.
         for name in ("backup_step4_text2", "backup_step4_when_ready_label"):
             w = self._get_builder_object(name)
             if w is not None and hasattr(w, "set_visible"):
@@ -3257,6 +3362,17 @@ class Handler:
         tree_scrolled = getattr(self, "_diff_step4_images_scrolled", None)
         if tree_scrolled is not None and hasattr(tree_scrolled, "set_visible"):
             tree_scrolled.set_visible(not is_active)
+        diff_frame = getattr(self, "diff_frame", None)
+        container = self._get_builder_object("backup_step4_contentvbox")
+        if (
+            diff_frame is not None
+            and container is not None
+            and hasattr(container, "child_set_property")
+        ):
+            try:
+                container.child_set_property(diff_frame, "expand", bool(is_active))
+            except Exception:
+                pass
         preview = None
         if is_active:
             try:
@@ -3276,12 +3392,18 @@ class Handler:
         if self.diff_status_label is None:
             return
         if not is_active:
-            text = _(
-                "Full backup: seekable index + 1 MiB block-hash (.rzbhash), usable as a future differential base."
-            )
+            usable_count = sum(1 for c in candidates if not c.get("all_drifted"))
+            if usable_count > 0:
+                text = _(
+                    "Full backup (.rzidx + .rzbhash). {count} compatible backup(s) found in this folder — choose Differential Backup to use or index one."
+                ).format(count=usable_count)
+            else:
+                text = _(
+                    "Full backup: seekable index + 1 MiB block-hash (.rzbhash), usable as a future differential base."
+                )
         elif not candidates:
             text = _(
-                "No full backup for the selected drive(s) was found in {folder}. Use Browse... to select one, or choose Full Backup."
+                "No compatible full backup for the selected drive(s) was found in {folder}. Choose Full Backup, or use 'Other folder...' if the base is in another directory."
             ).format(folder=self._get_backup_parent_dir())
         elif candidate is None:
             text = _("Select the full backup to use as the differential base.")

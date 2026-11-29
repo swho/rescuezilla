@@ -110,7 +110,7 @@ In full compliance with the upstream **GNU General Public License v3.0 or later
    - **Step 3 Re-entry Busy-Mount Fix (`mount_local_path.py`)**:
      - Reuses an already-mounted healthy read-write partition directly at `/mnt/backup` (`findmnt --mountpoint`, direct partition match, `rw` option verified, `os.listdir` health check) instead of needlessly calling `umount /mnt/backup` when returning from Step 4 -> Step 3 -> Next on the same destination partition, preventing spurious `target is busy` errors from desktop/FUSE watchers.
 
-10. **v2.3 Unified Backup-Set Folders & Point-in-Time Restore (2026-11-29, not yet tagged)**:
+10. **v2.3 Unified Backup-Set Folders & Point-in-Time Restore (2026-11-29, tag `2.7.0-seekzilla-v2.3`)**:
    - **On-disk layout (`backup_set.py`, `backup_manager.py`)**:
      - A backup-set folder's **root is the first full backup** (an ordinary Clonezilla-format image folder). Later recovery points of the same drive are added inside it as `snapshots/<YYYY-MM-DD-HHMM>-diff/` (differential) or `snapshots/<YYYY-MM-DD-HHMM>-full/` (new standalone full point). Nothing else in the root is modified, except that `snapshots/` is created on demand and `Info-bhash-*.rzbhash` files are written there when the user builds a missing index.
      - Differential manifests store a relative base path (`../..` for the root, `../<ts>-full` for a snapshot Full), so moving or renaming the **whole** set keeps every point restorable.
@@ -145,17 +145,19 @@ In full compliance with the upstream **GNU General Public License v3.0 or later
 
 ## Current Verification Status
 
-- **Verified (`v2.3`, working tree on `feature/seekable-index`, not yet tagged)**:
+- **Verified (`v2.3`, tag `2.7.0-seekzilla-v2.3` on `feature/seekable-index`)**:
   - Ubuntu 24.04 Noble Docker (`Python 3.12`): **341 / 341 tests passing** (incl. `test_backup_set.py` backup-set discovery / timeline / plan / incomplete-point / truncated-base / destination-inside-set / engine refusal tests built with the real `BackupManager` and fake `partclone`, `test_recovery_point_ui.py` Restore / Verify / Image Explorer panel tests that rebuild points through the real restore and verify pipelines, and the Step 4 / 5 / 7 card workflow tests), `ruff check --select F` 0 errors.
   - Three independent read-only reviews (logic layer, Backup UI, and a review of the fixes that fed about 30 existing backup layouts through the new rules) with reproduction experiments; every blocking / should-fix item they reported, except cloned-disk UUID matching (see Known limitations), was fixed with a regression test; in mutation checks (each fix removed in a scratch copy) the new tests failed for 26 of 27 mutants, the survivor being a redundant second Step 5 check that the destination plan also enforces.
   - Real GTK3 rendering of the real `rescuezilla.glade` + `Handler` under a private Xvfb display on the host (`1920×1080` and `1280×666`): Backup Step 4 cards (default, incomplete points, destination inside a set), Step 5 path preview, Restore Step 2 recovery point panel (including `[Incomplete]` points); checked for clipping at 720p.
-- **Verified in a VMware Live ISO VM (`v2.3` working tree before the last two small fix rounds; older integration-test ISO with the `v2.3` package copied in, real `partclone`, real GTK)**:
+- **Verified on a Live ISO built from commit `a9d15dd5` (integration-test build with SSH, booted in a VMware VM; real `partclone`, real GTK; the package files inside the ISO were compared file by file with the commit and are identical)**:
   - Full → Differential → second Full → second Differential into one backup-set folder; the second differential's manifest base was the second Full. All four points were restored out of order and each partition's content hash matched the state recorded at backup time; Verify passed for every point.
   - From the wizard: a real two-drive differential landed in each drive's `<set>/snapshots/<name>-diff` with the correct base, and a non-default recovery point chosen on Restore Step 2 was restored with matching hashes.
-  - A backup into `snapshots/` cancelled midway was shown as incomplete and not used as the next differential base; a destination inside a backup set was refused on Step 4 and Step 5; a copied set with different UUIDs was filtered out.
+  - A backup into `snapshots/` cancelled midway was shown as incomplete and not used as the next differential base; a cancel that arrived after the last partition had finished was reported as cancelled (not as success); a destination inside a backup set, chosen directly or through a symbolic link, was refused on Step 4 and Step 5 and nothing was created; a copied set with different UUIDs was filtered out.
+  - Recovery point panels (Restore / Verify / Image Explorer) at the Live ISO's `1280×800` screen: the selected row is visible (also after a rescan and after resizing the window), the Base column is not truncated, there is no horizontal scrollbar, Back / Next are fully visible.
   - A backup written by the ISO's older package was indexed (`.rzbhash` added, image files untouched), used as a differential base, and both points restored with matching hashes.
-  - Not covered there: the cancel button in the GUI, the Verify and Image Explorer recovery point panels in real GTK, `1280×720` layout.
-- **Pending (`v2.3`)**: re-run of this E2E on a test ISO built from this commit, and the Release ISO build.
+  - Known cosmetic issue: when the window is manually shrunk to `1024×600`, the default row of the Image Explorer panel is clipped by about 3 px at the bottom of the list.
+  - Not covered: a late cancel triggered through the GUI, keyboard navigation inside the panels, a real power loss or cable pull, restoring a `v2.3` set root with upstream Rescuezilla / Clonezilla.
+- **Release ISO (`v2.3`)**: built from the `2.7.0-seekzilla-v2.3` tag after this file was written; its checks are not recorded here.
 - **Verified (`v2.2.2`, tag `2.7.0-seekzilla-v2.2.2`)**:
   - **Automated unit & integration suites**:
     - Ubuntu 24.04 Noble Docker (`Python 3.12`): **224 / 224 tests passing** (incl. `test_mount_local_path.py` rw-reuse/ro/different-device/subvol/dead-FUSE tests, real `parted`-decorated/truncated model & integer-size regression test, parallel `.rzidx` `.rzbhash` builder bit-for-bit & cancel tests, `Needs .rzbhash` discovery & `nvme0n1 <-> nvme1n1` swap veto, 3-vs-4 / 4-vs-3 / fs-change / drifted per-partition preview, Step 4 live build & folder-switch workflow, symlink/FIFO security tests, 57 `test_display_mode.py` tests, and all upstream tests), `ruff check --select F` 0 errors, `sh -n` 0 errors, `msgfmt -c` 0 errors, `xmllint` & `desktop-file-validate` clean.

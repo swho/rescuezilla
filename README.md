@@ -2,7 +2,7 @@
 
 # SeekZilla（瞬尋救援龍）— Seekable Index, Multi-Disk & Hybrid Differential Backup (`v2.3`)
 
-> **非官方衍生分支聲明（GPL-3.0-or-later）**：**SeekZilla** 為 [rescuezilla/rescuezilla](https://github.com/rescuezilla/rescuezilla) 的社群衍生分支（分支 `feature/seekable-index`；`v2.3` 尚未定版，最新定版標籤 [`2.7.0-seekzilla-v2.2.2`](https://github.com/swho/rescuezilla/releases/tag/2.7.0-seekzilla-v2.2.2)），與官方 Rescuezilla 專案無隸屬或背書關係。所有修改與全新設計視覺素材均依 **GNU GPL v3.0 or later** 釋出，詳細修改紀錄與實測證據請見 [`FORK_NOTES.md`](FORK_NOTES.md)。
+> **非官方衍生分支聲明（GPL-3.0-or-later）**：**SeekZilla** 為 [rescuezilla/rescuezilla](https://github.com/rescuezilla/rescuezilla) 的社群衍生分支（分支 `feature/seekable-index`；最新定版標籤 [`2.7.0-seekzilla-v2.3`](https://github.com/swho/rescuezilla/releases/tag/2.7.0-seekzilla-v2.3)），與官方 Rescuezilla 專案無隸屬或背書關係。所有修改與全新設計視覺素材均依 **GNU GPL v3.0 or later** 釋出，詳細修改紀錄與實測證據請見 [`FORK_NOTES.md`](FORK_NOTES.md)。
 
 ---
 
@@ -110,7 +110,7 @@
 | **Ubuntu 24.04 Noble（6 核容器，64 MiB 真實系統執行檔語料）** | 舊 `zlib1g gzip -6 (8t, 1M)`：`189.5 MB/s` (41.24%) → 新 `libdeflate gzip -6 (auto, 1M)`：**`727.3 MB/s` (3.84×, 40.91%)** → 新預設 `libzstd zstd -3 (auto, 4M)`：**`1,745.6 MB/s` (9.21×, 39.66%)** |
 | **VMware Live ISO 實機（2 vCPU / 2 GiB RAM，64 MiB 語料）** | 舊 `zlib1g`：`73.8 MB/s` (39.84%) → 新 `libdeflate`：**`243.6 MB/s` (3.30×, 39.25%)** → 新預設 `libzstd 4M`：**`715.9 MB/s` (9.70×, 33.70%)** |
 | **實體雙 NVMe 裸機多磁碟備份稽核（i9-13980HX，2.271 TiB → 1.153 TiB）** | 9 個分區全數 `Partclone exit code: 0`、`Info-img-id.txt` SHA-512 100% 吻合、抽樣解壓 496 個 frame（含全部 314 個跨 4 GB split 邊界幀）**0 錯誤**；全部 8 個可瀏覽分區透過 `.rzidx` 於 **0.000s～0.543s** 瞬開 |
-| **自動化單元測試 (`v2.3`，尚未定版)** | Noble Docker 單元測試 **341 / 341 通過**、`ruff` 0 錯誤；三次獨立審查（邏輯層、備份介面、修正複查），指出的問題（同母片 UUID 相同除外）均已修正並附回歸測試；主機上以 Xvfb 渲染真實 GTK3 畫面（`1920×1080`、`1280×666`）。VMware Live ISO 實機測試（最後兩輪小修正之前的版本；舊的整合測試 ISO 加上覆蓋進去的 `v2.3` 套件，真實 `partclone` 與真實 GTK）：完整 → 差異 → 第二份完整 → 第二份差異共四個時間點，逐一還原後各分割區內容雜湊與當時相符，Verify 全數通過；由精靈啟動的雙磁碟差異備份與非預設時間點還原皆正確。**以本 commit 建出的測試 ISO 重跑與 Release ISO：尚未進行（pending）。** |
+| **自動化單元測試與實機測試 (`v2.3`)** | Noble Docker 單元測試 **341 / 341 通過**、`ruff` 0 錯誤；三次獨立審查（邏輯層、備份介面、修正複查），指出的問題（同母片 UUID 相同除外）均已修正並附回歸測試；主機上以 Xvfb 渲染真實 GTK3 畫面（`1920×1080`、`1280×666`）。VMware Live ISO 實機測試（以 commit `a9d15dd5` 建出的整合測試 ISO，ISO 內程式與 commit 逐檔比對相同；真實 `partclone` 與真實 GTK）：完整 → 差異 → 第二份完整 → 第二份差異共四個時間點，逐一還原後各分割區內容雜湊與當時相符，Verify 全數通過；由精靈啟動的雙磁碟差異備份與非預設時間點還原皆正確；時間點面板在 Live ISO 的 `1280×800` 下選取列可見、Base 欄完整、無水平捲軸。Release ISO 於打 tag 後建置，其檢查結果不記錄在本檔。 |
 | **自動化單元測試與 Live E2E (`v2.2.2`)** | Noble Docker 單元測試 **224 / 224 通過** + **VMware Live ISO 實機 GTK3 Step 1→5 E2E 通過**（真實 `lsblk`/`parted` 雙碟掃描 381 MB 舊版無索引備份 → Step 4 自動辨識 `2/2 drives · Needs .rzbhash index` → 內建多核心即時補建 5 區 `.rzbhash` 且原檔 100% 零異動 → 自動轉為 `Ready` 進入 Step 5 `-diff-seekzilla`，並補齊 Step 4 返回 Step 3 同磁碟免重掛避開 `busy` 測試）+ `SeekZilla Browser` **217 / 217 通過**（`ruff` 0 錯誤）；VMware Live ISO 亦完成 FAT32 / Btrfs / NTFS Full Base → V2 異動 → 差異備份（大小僅為 Base 的 **8.8%**、Base 零異動）→ `VerifyManager` (`partclone.chkimg`) → 1-bit 基準損毀阻斷（exit `4`）→ `partclone.restore` V2 100% SHA-256 吻合 → `merge` 合併回原版完整映像 → `SeekZilla Browser` **0.002s～0.004s** 瞬開與 100% SHA-256 復原 |
 
 ---

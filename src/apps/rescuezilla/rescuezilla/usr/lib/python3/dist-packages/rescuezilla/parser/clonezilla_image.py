@@ -238,6 +238,19 @@ class ClonezillaImage:
         notes_filepath = os.path.join(dir, "rescuezilla.description.txt")
         if os.path.exists(notes_filepath):
             self.user_notes = Utility.read_file_into_string(notes_filepath)
+        if self.is_rzdiff_image and isinstance(self.rzdiff_manifest, dict):
+            base_name = (
+                (self.rzdiff_manifest.get("base_image") or {}).get("suggested_dir_name")
+                or ""
+            )
+            if base_name:
+                tag = "[Diff <- " + str(base_name) + "]"
+                if tag not in self.user_notes:
+                    self.user_notes = (
+                        (tag + " " + self.user_notes).strip()
+                        if self.user_notes
+                        else tag
+                    )
 
         if is_display_multidisk:
             multidisk_desc = _(

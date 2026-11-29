@@ -32,6 +32,7 @@
 # ----------------------------------------------------------------------
 import collections
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -39,8 +40,9 @@ import time
 import traceback
 from datetime import datetime
 
+import backup_set
 import block_hash
-from backup_manager import BackupManager, compute_backup_dest_dirs
+from backup_manager import BackupManager
 from gtk_ui_manager import GtkUiManager
 from clone_manager import CloneManager
 from image_explorer_manager import ImageExplorerManager
@@ -241,6 +243,52 @@ def discover_compatible_base_images(
                 continue
         return ""
 
+    def _read_blkid_uuids(folder_path, entries, disks, known_parts):
+        """Filesystem UUIDs from `blkid.list` filtered strictly to THIS backup's drive."""
+        if "blkid.list" not in entries:
+            return set()
+        uuids = set()
+        disk_set = set(disks or ())
+        part_set = set(known_parts or ())
+        line_re = _re.compile(r"^(/dev/\S+?):\s*(.*)$")
+        uuid_re = _re.compile(r'(?:^|\s)UUID="([^"]+)"')
+        try:
+            with open(_os.path.join(folder_path, "blkid.list"), "r", encoding="utf-8", errors="replace") as fh:
+                for raw in fh:
+                    m = line_re.match(raw.strip())
+                    if not m:
+                        continue
+                    pshort = _short_partition(m.group(1))
+                    belongs = pshort in part_set
+                    if not belongs and disk_set:
+                        for d in disk_set:
+                            if pshort == d or (
+                                pshort.startswith(d)
+                                and len(pshort) > len(d)
+                                and pshort[len(d)] in "0123456789p"
+                            ):
+                                belongs = True
+                                break
+                    if not belongs:
+                        continue
+                    um = uuid_re.search(m.group(2))
+                    if um and um.group(1).strip():
+                        uuids.add(um.group(1).strip().lower())
+        except OSError:
+            return set()
+        return uuids
+
+    def _live_drive_uuids(dinfo):
+        out = set()
+        if not isinstance(dinfo, dict):
+            return out
+        for pinfo in (dinfo.get("partitions") or {}).values():
+            if isinstance(pinfo, dict):
+                u = str(pinfo.get("uuid") or "").strip().lower()
+                if u:
+                    out.add(u)
+        return out
+
     def _drive_capacity(info):
         try:
             return float(int(str(info.get("capacity")).strip()))
@@ -330,9 +378,22 @@ def discover_compatible_base_images(
                 else None
             )
             folder["parted_model"] = _read_parted_model(path, entries, disks)
+            folder["uuids"] = _read_blkid_uuids(
+                path, entries, disks, set(bhash_parts) | set(ptcl_parts)
+            )
         folders.append(folder)
 
     all_drives = drive_state if isinstance(drive_state, dict) else {}
+
+    def _uuid_status(folder, dk):
+        """True if partition UUIDs overlap, False if both sides have UUIDs with 0 overlap, else None."""
+        bu = folder.get("uuids") if needs_mode else None
+        if not bu:
+            return None
+        lu = _live_drive_uuids(all_drives.get(dk))
+        if not lu:
+            return None
+        return bool(lu & bu)
 
     def _models_match(drive_model, folder):
         """Compare CombinedDriveState model (from parted or lsblk) against backup hardware metadata.
@@ -366,7 +427,9 @@ def discover_compatible_base_images(
         return False
 
     def _blkdev_contradicts(folder, dk):
-        """True when backup hardware metadata definitely describes a different physical disk."""
+        """True when UUID or hardware metadata definitely describes a different physical disk."""
+        if needs_mode and _uuid_status(folder, dk) is False:
+            return True
         info = folder.get("blkdev") if needs_mode else None
         if not info or info["size"] is None:
             return False
@@ -831,6 +894,421 @@ def build_differential_partition_preview(drive_keys, partitions_to_backup_by_dri
     }
 
 
+# ----------------------------------------------------------------------
+# SeekZilla v2.3: per-drive Backup-Set helpers for Backup Step 4/5/7
+# (pure logic, no GTK; the matching itself lives in backup_set.py)
+# ----------------------------------------------------------------------
+
+
+def backup_set_base_label(entry):
+    """Human-readable name of the Full point a differential would use as base."""
+    if not isinstance(entry, dict):
+        return "?"
+    if "latest_full_dir" in entry and not entry.get("latest_full_dir"):
+        return "no complete Full point"
+    disp = entry.get("latest_full_display") or ""
+    if entry.get("latest_full_is_root", True):
+        return "Initial Full ({t})".format(t=disp) if disp else "Initial Full"
+    name = "snapshots/" + str(entry.get("latest_full_name") or "?")
+    return "{n} ({t})".format(n=name, t=disp) if disp else name
+
+
+def backup_set_status_tag(entry, is_latest=False):
+    """Status tag shown next to a backup-set folder, e.g. `[Latest · 3 points · 3/4 parts · Ready]`."""
+    entry = entry if isinstance(entry, dict) else {}
+    tags = []
+    if is_latest:
+        tags.append("Latest")
+    points = int(entry.get("snapshot_count") or 1)
+    tags.append("{n} point{s}".format(n=points, s="" if points == 1 else "s"))
+    selected = int(entry.get("selected_part_count") or 0)
+    if selected:
+        tags.append(
+            "{o}/{s} parts".format(o=int(entry.get("overlap_count") or 0), s=selected)
+        )
+    incomplete = int(entry.get("incomplete_count") or 0)
+    if incomplete:
+        tags.append("{n} incomplete".format(n=incomplete))
+    if entry.get("drifted"):
+        tags.append("Device drifted")
+    elif entry.get("has_complete_full") is False:
+        tags.append("No complete Full · Full only")
+    elif entry.get("not_indexable_reason"):
+        tags.append("Not indexable · Full only")
+    elif not entry.get("has_any_bhash"):
+        tags.append("Needs .rzbhash")
+    elif entry.get("needs_bhash"):
+        tags.append(
+            "Needs .rzbhash ({n} part{s})".format(
+                n=int(entry.get("missing_bhash_count") or 0),
+                s="" if int(entry.get("missing_bhash_count") or 0) == 1 else "s",
+            )
+        )
+    else:
+        tags.append("Ready")
+    return "[" + " · ".join(tags) + "]"
+
+
+def backup_set_timeline_text(entry, max_points=4):
+    """One-line timeline summary (newest first), e.g. `↳ Timeline: ... Diff → ... Initial Full`."""
+    entry = entry if isinstance(entry, dict) else {}
+    points = list(entry.get("timeline") or [])
+    labels = []
+    for point in points[: max(1, int(max_points))]:
+        if point.get("is_root"):
+            kind = "Initial Full"
+        elif point.get("kind") == "diff":
+            kind = "Diff"
+        else:
+            kind = "Full"
+        when = point.get("display_time") or point.get("name") or "?"
+        if point.get("complete") is False:
+            kind += " (incomplete)"
+        labels.append("{t} {k}".format(t=when, k=kind))
+    text = "↳ Timeline: " + (" → ".join(labels) if labels else "?")
+    hidden = len(points) - len(labels)
+    if hidden > 0:
+        text += " → +{n} older".format(n=hidden)
+    legacy = entry.get("legacy_sibling_diffs") or []
+    if legacy:
+        text += "  · {n} older flat diff folder(s) beside it".format(n=len(legacy))
+    return text
+
+
+def backup_set_choice_description(choice, entry=None):
+    """Plain-text description of a per-drive Step 4 choice (used by Step 7)."""
+    action = (choice or {}).get("action", "new_full")
+    name = (entry or {}).get("set_name") or os.path.basename(
+        os.path.normpath(str((choice or {}).get("set_dir") or "?"))
+    )
+    if action == "existing_diff":
+        return "Differential point in existing folder {name} (Base: {base})".format(
+            name=name, base=backup_set_base_label(entry)
+        )
+    if action == "existing_full":
+        return "New Full point in existing folder {name}".format(name=name)
+    return "New backup-set folder (Full backup)"
+
+
+def find_backup_set_entry(entries, set_dir):
+    """The entry of `entries` (per-drive backup_sets list) whose set_dir is `set_dir`."""
+    if not set_dir:
+        return None
+    norm = os.path.normpath(set_dir)
+    for entry in entries or []:
+        if os.path.normpath(entry.get("set_dir") or "") == norm:
+            return entry
+    return None
+
+
+SEEKZILLA_BSET_CARDS_MIN_HEIGHT = 140
+# Recovery point grid: column -> (minimum width in characters, ellipsize mode)
+# for the columns that shrink first (2 = Base, 4 = Folder, 5 = Notes).
+SEEKZILLA_RP_ELLIPSIZED_COLUMNS = {2: (12, "END"), 4: (12, "MIDDLE"), 5: (6, "END")}
+
+
+def backup_set_diff_disabled_reason(entry):
+    """Why the Differential radio of a folder can never be used ("" = selectable).
+
+    No complete Full point, or a base that cannot be indexed. A base that
+    only needs Build Index (.rzbhash) stays selectable; a drifted folder
+    stays selectable and is refused on Next (it names the drive change).
+    """
+    entry = entry if isinstance(entry, dict) else {}
+    if entry.get("has_complete_full") is False:
+        return entry.get("not_ready_reason") or "no complete Full point"
+    if entry.get("not_indexable_reason") and not entry.get("drifted"):
+        return entry.get("not_indexable_reason")
+    return ""
+
+
+class BackupSetSelectionError(ValueError):
+    """A Step 4 choice no longer matches the scanned backup-set folders."""
+
+
+def validate_backup_set_choices(drive_keys, choices, entries_by_drive, destination_problem=None):
+    """Return an actionable error message for the first unusable choice, else None."""
+    if destination_problem:
+        return destination_problem.get("message") or str(destination_problem)
+    used_sets = {}
+    for dk in list(drive_keys or []):
+        choice = (choices or {}).get(dk) or {"action": "new_full"}
+        if choice.get("action", "new_full") == "new_full" or not choice.get("set_dir"):
+            continue
+        norm = os.path.realpath(choice["set_dir"])
+        if norm in used_sets:
+            return (
+                "{a} and {b} both chose the backup folder {folder}.\n\nEach backup-set "
+                "folder holds one drive: choose a different folder or New Folder (Full "
+                "Backup) for one of them."
+            ).format(a=used_sets[norm], b=dk, folder=choice["set_dir"])
+        used_sets[norm] = dk
+    for dk in list(drive_keys or []):
+        choice = (choices or {}).get(dk) or {"action": "new_full"}
+        action = choice.get("action", "new_full")
+        if action == "new_full":
+            continue
+        entry = find_backup_set_entry((entries_by_drive or {}).get(dk), choice.get("set_dir"))
+        if entry is None or not os.path.isdir(entry.get("set_dir") or ""):
+            return (
+                "{dk}: the selected backup folder is no longer available:\n{folder}\n\n"
+                "Choose New Folder (Full Backup), or click Browse to rescan the destination."
+            ).format(dk=dk, folder=choice.get("set_dir"))
+        if action != "existing_diff":
+            continue
+        if entry.get("drifted"):
+            return (
+                "{dk}: the backup folder {name} was saved when this drive had a different "
+                "device name ({old} -> {new}).\n\nDifferential backup requires matching "
+                "partition names. Choose Full or New Folder (Full Backup) for this drive, or "
+                "reboot if your drives enumerated in a different order."
+            ).format(
+                dk=dk,
+                name=entry.get("set_name"),
+                old=entry.get("base_drive_name") or "?",
+                new=re.sub(r"^/dev/", "", str(dk)),
+            )
+        if entry.get("has_complete_full") is False:
+            return (
+                "{dk}: {name} cannot receive a differential backup: {reason}.\n\n"
+                "An interrupted or failed backup is never used as a base. Choose Full "
+                "(a new full point in this folder) or New Folder (Full Backup) for this drive."
+            ).format(dk=dk, name=entry.get("set_name"), reason=entry.get("not_ready_reason") or "?")
+        if entry.get("not_indexable_reason"):
+            return (
+                "{dk}: {name} cannot be used as a differential base: {reason}.\n\n"
+                "Choose Full (a new full point in this folder) or New Folder (Full Backup) "
+                "for this drive."
+            ).format(dk=dk, name=entry.get("set_name"), reason=entry.get("not_indexable_reason"))
+        if not entry.get("has_any_bhash"):
+            return (
+                "{dk}: the differential base of {name} ({base}) has no block-hash index "
+                "(Info-bhash-*.rzbhash) yet.\n\nClick 'Build Index (.rzbhash)...' next to the "
+                "folder (read-only on your original backup), or choose Full or New Folder "
+                "(Full Backup) for this drive."
+            ).format(dk=dk, name=entry.get("set_name"), base=backup_set_base_label(entry))
+    return None
+
+
+def build_backup_set_diff_selection(drive_keys, choices, entries_by_drive):
+    """Candidate-style dict (for build_differential_partition_preview) or None.
+
+    Only drives with an `existing_diff` choice get a base (the backup set's
+    newest Full point); every other drive is listed in `missing_drives` and
+    is backed up as full.
+    """
+    keys = list(drive_keys or [])
+    base_dirs = collections.OrderedDict()
+    base_parts = {}
+    missing_bhash = {}
+    for dk in keys:
+        choice = (choices or {}).get(dk) or {}
+        if choice.get("action") != "existing_diff":
+            continue
+        entry = find_backup_set_entry((entries_by_drive or {}).get(dk), choice.get("set_dir"))
+        if entry is None:
+            # Never silently turn a Differential choice into a full backup
+            # (its destination is still named ...-diff).
+            raise BackupSetSelectionError(
+                "{dk}: the backup folder chosen for the differential backup is no longer "
+                "listed:\n{folder}\n\nGo back to Step 4, click Browse to rescan the "
+                "destination and choose again.".format(dk=dk, folder=choice.get("set_dir"))
+            )
+        base_dir = choice.get("base_dir") or entry.get("latest_full_dir")
+        if not base_dir:
+            raise BackupSetSelectionError(
+                "{dk}: {name} has no complete Full point to use as differential base.".format(
+                    dk=dk, name=entry.get("set_name")
+                )
+            )
+        base_dirs[dk] = base_dir
+        if os.path.normpath(base_dir or "") == os.path.normpath(
+            entry.get("latest_full_dir") or ""
+        ):
+            known_parts = list(entry.get("known_parts") or [])
+            missing = list(entry.get("missing_images") or [])
+        else:
+            # Defensive: a base other than the scanned newest Full point.
+            status = block_hash.inspect_base_dir_bhash_status(base_dir)
+            known_parts = sorted(set(status["ptcl_parts"]) | set(status["bhash_parts"]))
+            missing = list(status["missing_images"])
+        base_parts[dk] = known_parts
+        if missing:
+            missing_bhash[dk] = [(base_dir, missing)]
+    if not base_dirs:
+        return None
+    return {
+        "base_dirs_by_drive": base_dirs,
+        "base_dir": next(iter(base_dirs.values())),
+        "missing_drives": [dk for dk in keys if dk not in base_dirs],
+        "drifted_drives": {},
+        "base_parts_by_drive": base_parts,
+        "missing_bhash_by_drive": missing_bhash,
+    }
+
+
+# ----------------------------------------------------------------------
+# SeekZilla v2.3: Recovery Point (point-in-time) helpers for the Restore /
+# Verify / Image Explorer Step 2 panels. Pure functions (no GTK).
+#
+# ImageFolderQuery lists ONE row per backup-set folder (its root key). The
+# folder's timeline is `image_folder_query.snapshots_by_root_key[root_key]`
+# (newest first; every point dict carries the `key` of its own image, which
+# is registered in `image_folder_query.image_dict` but not listed as a row).
+# ----------------------------------------------------------------------
+
+
+def recovery_points_for_root(image_folder_query, root_key):
+    """Timeline of the backup-set folder listed as `root_key` (newest first).
+
+    Returns [] when the folder has a single point (legacy / upstream image,
+    non-SeekZilla format): the Step 2 behaviour is then unchanged. Points whose
+    image is not in `image_dict` are skipped (they could not be restored).
+    """
+    if image_folder_query is None or root_key is None:
+        return []
+    timelines = getattr(image_folder_query, "snapshots_by_root_key", None) or {}
+    image_dict = getattr(image_folder_query, "image_dict", None) or {}
+    points = [
+        p
+        for p in (timelines.get(root_key) or [])
+        if isinstance(p, dict) and p.get("key") in image_dict
+    ]
+    if len(points) <= 1:
+        return []
+    return points
+
+
+def find_recovery_point(points, key):
+    for point in points or []:
+        if point.get("key") == key:
+            return point
+    return None
+
+
+def recovery_point_is_complete(point):
+    """False for a point of an interrupted / failed backup (see backup_set.py)."""
+    return (point or {}).get("complete") is not False
+
+
+def recovery_point_is_selectable(point):
+    """An incomplete differential point cannot be rebuilt: never selectable.
+
+    An incomplete Full point stays selectable (its saved partitions can still
+    be restored); the hint then warns that partitions are missing.
+    """
+    return recovery_point_is_complete(point) or (point or {}).get("kind") != "diff"
+
+
+def default_recovery_point_key(points, prefer_full=False):
+    """Newest COMPLETE point; for Image Explorer the newest complete Full point
+    (it cannot mount a Diff). Falls back to the newest selectable point."""
+    if not points:
+        return None
+    candidates = [p for p in points if not prefer_full or p.get("kind") != "diff"]
+    for point in candidates:
+        if recovery_point_is_complete(point):
+            return point.get("key")
+    for point in candidates + list(points):
+        if recovery_point_is_selectable(point):
+            return point.get("key")
+    return points[0].get("key")
+
+
+def recovery_point_latest_key(points):
+    """Key of the newest COMPLETE point (shown as "(latest)"), or None."""
+    for point in points or []:
+        if recovery_point_is_complete(point):
+            return point.get("key")
+    return None
+
+
+def incomplete_diff_point_count(points):
+    return sum(
+        1 for p in points or [] if p.get("kind") == "diff" and not recovery_point_is_complete(p)
+    )
+
+
+def recovery_point_kind_tag(point):
+    if (point or {}).get("kind") == "diff":
+        tag = _("[Differential]")
+    elif (point or {}).get("is_root"):
+        tag = _("[Full · Initial]")
+    else:
+        tag = _("[Full]")
+    if not recovery_point_is_complete(point):
+        tag += " " + _("[Incomplete]")
+    return tag
+
+
+def recovery_point_base_text(point):
+    """`Base: ...` for a differential point, "" for a full point."""
+    if (point or {}).get("kind") != "diff":
+        return ""
+    label = point.get("base_label") or "?"
+    if point.get("base_missing"):
+        return _("Base: {base} (NOT FOUND)").format(base=label)
+    return _("Base: {base}").format(base=label)
+
+
+def recovery_point_folder_text(point):
+    if (point or {}).get("is_root"):
+        return _("folder root")
+    return "snapshots/" + str((point or {}).get("name") or "?")
+
+
+def recovery_point_data_bytes(point_dir):
+    """Bytes of the files stored directly in the point's folder (stat only)."""
+    total = 0
+    try:
+        with os.scandir(point_dir) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        total += entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
+    except (OSError, TypeError):
+        return None
+    return total
+
+
+def recovery_point_summary(point):
+    """One line: `2026-12-05 14:00 [Differential] Base: 2026-12-01 09:00 Full`."""
+    bits = [str((point or {}).get("display_time") or "?"), recovery_point_kind_tag(point)]
+    base = recovery_point_base_text(point)
+    if base:
+        bits.append(base)
+    return " ".join(bits)
+
+
+def expand_verify_image_keys(image_folder_query, root_keys, only_key=None):
+    """Image keys Verify checks for the selected Step 2 rows.
+
+    Every point of a multi-point backup-set folder is verified (oldest first,
+    so a Base is checked before the differential points built on it), unless
+    exactly one folder is selected and `only_key` names one of its points.
+    """
+    keys = []
+    root_keys = list(root_keys or [])
+    for root_key in root_keys:
+        points = recovery_points_for_root(image_folder_query, root_key)
+        if not points:
+            keys.append(root_key)
+        elif len(root_keys) == 1 and only_key is not None:
+            if find_recovery_point(points, only_key) is None:
+                raise KeyError(only_key)
+            keys.append(only_key)
+        else:
+            # An incomplete differential point cannot be rebuilt: skipped
+            # (the panel hint says how many).
+            keys.extend(
+                p["key"] for p in reversed(points) if recovery_point_is_selectable(p)
+            )
+    seen = set()
+    return [k for k in keys if not (k in seen or seen.add(k))]
+
+
 class Handler:
     """As an event driven application, this handler is where most of the application logic is done.
     The widgets in the GTKBuilder (.glade) XML file are configured with the function names defined in this file (eg,
@@ -921,6 +1399,9 @@ class Handler:
         # SeekZilla v2.2: Backup Mode & Differential Base selection on Step 4
         # (destination folder), refreshed whenever the folder scan completes.
         self._init_differential_backup_ui()
+        # SeekZilla v2.3: Recovery Point panels on Restore / Verify / Image
+        # Explorer Step 2 (only shown for multi-point backup-set folders).
+        self._init_recovery_point_panels()
         if hasattr(self.image_folder_query, "set_on_scan_complete_callback"):
             self.image_folder_query.set_on_scan_complete_callback(
                 self._on_image_folder_scan_complete
@@ -1410,47 +1891,79 @@ class Handler:
                         self.handle_mount_local_or_remote()
                     )
                 elif self.current_page == Page.BACKUP_DESTINATION_FOLDER:
-                    # SeekZilla v2.2: the backup mode is chosen on this page, so
-                    # Step 5 directly proposes the matching folder name.
-                    diff_selection, diff_error = self.get_differential_backup_selection()
-                    if diff_error is not None:
-                        ErrorMessageModalPopup(self.builder, diff_error)
+                    # SeekZilla v2.3: every drive picks New Folder / existing
+                    # folder Differential / existing folder Full on its own card.
+                    choices, choice_error = self.get_backup_set_choices()
+                    if choice_error is not None:
+                        ErrorMessageModalPopup(self.builder, choice_error)
                     else:
+                        try:
+                            diff_selection = build_backup_set_diff_selection(
+                                self._get_backup_drive_keys(),
+                                choices,
+                                self.bset_entries_by_drive,
+                            )
+                        except BackupSetSelectionError as exc:
+                            diff_selection = None
+                            choice_error = str(exc)
+                            ErrorMessageModalPopup(self.builder, choice_error)
+                    if choice_error is None:
+                        self.bset_confirmed_choices = choices
                         self.diff_selection = diff_selection
-                        enduser_date = datetime.today().strftime(
-                            "%Y-%m-%d-%H%M"
-                        ) + self.get_default_backup_folder_suffix(
-                            diff_selection is not None
+                        self.backup_destination_plan = None
+                        self.builder.get_object("backup_name").set_text(
+                            self.get_backup_step5_default_name()
                         )
-                        self.builder.get_object("backup_name").set_text(enduser_date)
+                        self._update_backup_step5_preview()
                         self.current_page = Page.BACKUP_IMAGE_NAME_SELECTION
                         self.builder.get_object("backup_tabs").set_current_page(4)
                 elif self.current_page == Page.BACKUP_IMAGE_NAME_SELECTION:
-                    selected_directory = self.builder.get_object(
-                        "backup_folder_label"
-                    ).get_text()
+                    selected_directory = self._get_backup_parent_dir()
                     folder_name = self.builder.get_object("backup_name").get_text()
-                    dest_dir = os.path.join(selected_directory, folder_name)
-                    planned_dest_dirs = compute_backup_dest_dirs(
-                        dest_dir, self.active_backup_drive_keys
-                    )
-                    existing_folders = [
-                        os.path.basename(d)
-                        for d in planned_dest_dirs.values()
-                        if os.path.exists(d)
-                    ]
-                    if existing_folders:
+                    # Defence in depth (Step 4 refuses it too): never save a
+                    # backup inside a backup folder or its snapshots/.
+                    dest_problem = backup_set.destination_problem(selected_directory)
+                    if dest_problem is not None:
+                        plan, plan_error = None, dest_problem["message"]
+                    else:
+                        plan, plan_error = self.get_backup_destination_plan(folder_name)
+                    if plan_error is not None:
+                        ErrorMessageModalPopup(self.builder, plan_error)
+                    elif plan["existing_conflicts"]:
                         # TODO: Find best wording, then add to translation files
                         ErrorMessageModalPopup(
                             self.builder,
                             "There already exists a folder with the same name: {folder}\n\nPlease select a different name for the backup image.".format(
-                                folder=", ".join(existing_folders)
+                                folder=", ".join(plan["existing_conflicts"])
                             ),
                         )
                     else:
+                        planned_dest_dirs = plan["dest_dirs_by_drive"]
+                        # Exactly the bases validated / resolved by the destination
+                        # plan; index status and partition lists follow that base.
+                        plan_choices = collections.OrderedDict()
+                        for dk, choice in (self.bset_confirmed_choices or {}).items():
+                            choice = dict(choice)
+                            if dk in plan["diff_base_dirs_by_drive"]:
+                                choice["base_dir"] = plan["diff_base_dirs_by_drive"][dk]
+                            plan_choices[dk] = choice
+                        try:
+                            new_diff_selection = build_backup_set_diff_selection(
+                                self._get_backup_drive_keys(),
+                                plan_choices,
+                                self.bset_entries_by_drive,
+                            )
+                        except BackupSetSelectionError as exc:
+                            # Nothing below is applied: stay on Step 5.
+                            ErrorMessageModalPopup(self.builder, str(exc))
+                            return
                         print("User selected: " + str(list(planned_dest_dirs.values())))
-                        self.dest_dir = dest_dir
+                        self.backup_destination_plan = plan
+                        # Always a real destination (first drive); every consumer
+                        # reads dest_dirs_by_drive[dk] first, this is only a fallback.
+                        self.dest_dir = next(iter(planned_dest_dirs.values()))
                         self.dest_dirs_by_drive = planned_dest_dirs
+                        self.diff_selection = new_diff_selection
                         self.backup_parent_dir = selected_directory
                         self.backup_folder_name = folder_name
                         self.backup_notes = self.builder.get_object(
@@ -1458,7 +1971,7 @@ class Handler:
                         ).get_text()
                         self.current_page = Page.BACKUP_COMPRESSION_CUSTOMIZATION
                         self.builder.get_object("backup_tabs").set_current_page(5)
-                        # The differential base was chosen on Step 4; only warn here
+                        # The differential bases were chosen on Step 4; only warn here
                         # when the chosen compression cannot produce a diff image.
                         self._update_diff_compression_warning()
                 elif self.current_page == Page.BACKUP_COMPRESSION_CUSTOMIZATION:
@@ -1503,17 +2016,11 @@ class Handler:
                             diff_base_dirs_by_drive=diff_base_dirs_by_drive,
                         )
                     else:
-                        diff_base_dir = None
-                        if diff_selection is not None:
-                            diff_base_dir = (diff_base_dirs_by_drive or {}).get(
-                                self.selected_drive_key
-                            )
-                            if (
-                                diff_base_dir is None
-                                and self.selected_drive_key
-                                not in (diff_selection.get("drifted_drives") or {})
-                            ):
-                                diff_base_dir = diff_selection.get("base_dir")
+                        # SeekZilla v2.3: only a drive whose Step 4 card chose
+                        # Differential has a base (never a fallback base).
+                        diff_base_dir = (diff_base_dirs_by_drive or {}).get(
+                            self.selected_drive_key
+                        )
                         self.backup_manager.start_backup(
                             self.selected_drive_key,
                             self.partitions_to_backup,
@@ -1554,9 +2061,19 @@ class Handler:
                     if len(iters) == 0:
                         ErrorMessageModalPopup(self.builder, "No image selected")
                     else:
-                        self.selected_image_absolute_path = list_store.get(iters[0], 0)[
-                            0
-                        ]
+                        # SeekZilla v2.3: a multi-point backup-set folder is
+                        # restored from the recovery point chosen on Step 2
+                        # (its own image object: Full, or Differential + Base).
+                        point_key, point_error = self.get_recovery_point_image_key(
+                            Mode.RESTORE, list_store.get(iters[0], 0)[0]
+                        )
+                        if point_error is not None:
+                            ErrorMessageModalPopup(self.builder, point_error)
+                            return
+                        self.selected_image_absolute_path = point_key
+                        self.selected_recovery_point = self.get_selected_recovery_point(
+                            Mode.RESTORE, point_key
+                        )
                         print("User image: " + self.selected_image_absolute_path)
                         image = self.image_folder_query.image_dict[
                             self.selected_image_absolute_path
@@ -1734,9 +2251,16 @@ class Handler:
                     else:
                         image_list = []
                         is_needs_decryption = False
+                        # SeekZilla v2.3: multi-point backup-set folders expand
+                        # to all their recovery points (or the one chosen).
+                        verify_keys, point_error = self.get_verify_image_keys(
+                            [list_store.get(iterator, 0)[0] for iterator in iters]
+                        )
+                        if point_error is not None:
+                            ErrorMessageModalPopup(self.builder, point_error)
+                            return
                         # Gather images for multiple selection case
-                        for iterator in iters:
-                            image_absolute_path = list_store.get(iterator, 0)[0]
+                        for image_absolute_path in verify_keys:
                             print("User image: " + image_absolute_path)
                             image = self.image_folder_query.image_dict[
                                 image_absolute_path
@@ -1980,9 +2504,15 @@ class Handler:
                     if len(iters) == 0:
                         ErrorMessageModalPopup(self.builder, "No image selected")
                     else:
-                        self.selected_image_absolute_path = list_store.get(iters[0], 0)[
-                            0
-                        ]
+                        # SeekZilla v2.3: mount the recovery point chosen on
+                        # Step 2 (default: the newest Full point).
+                        point_key, point_error = self.get_recovery_point_image_key(
+                            Mode.IMAGE_EXPLORER, list_store.get(iters[0], 0)[0]
+                        )
+                        if point_error is not None:
+                            ErrorMessageModalPopup(self.builder, point_error)
+                            return
+                        self.selected_image_absolute_path = point_key
                         print("User image: " + self.selected_image_absolute_path)
                         image = self.image_folder_query.image_dict[
                             self.selected_image_absolute_path
@@ -2919,6 +3449,653 @@ class Handler:
             self.image_folder_query.query_folder(text)
 
     # ------------------------------------------------------------------
+    # SeekZilla v2.3: Recovery Point panels (Restore / Verify / Image
+    # Explorer Step 2). Built programmatically below each Step 2 image table
+    # (no Glade edits); hidden unless exactly one multi-point backup-set
+    # folder is selected (Verify: also for a multi-folder selection).
+    # ------------------------------------------------------------------
+
+    def _recovery_point_panel_specs(self):
+        return [
+            (
+                Mode.RESTORE,
+                {
+                    "page": "restore_step2_vbox1",
+                    "frame": "restore_step2_frame",
+                    "container": "restore_step2_content_vbox",
+                    "after": "restore_step2_scrolledwindow",
+                    "treeselection": "restore_image_selection_treeselection",
+                    "labels": ("restore_step2_text", "restore_step2_text1"),
+                    "title": _("Recovery Point (Point-in-Time Restore)"),
+                },
+            ),
+            (
+                Mode.VERIFY,
+                {
+                    "page": "verify_step2_vbox1",
+                    "frame": "verify_step2_frame",
+                    "container": "verify_step2_content_vbox",
+                    "after": "verify_step2_scrolledwindow",
+                    "treeselection": "verify_image_selection_treeselection",
+                    "labels": (
+                        "verify_step2_text",
+                        "verify_step2_text1",
+                        "verify_step2_start_verification_label",
+                    ),
+                    "title": _("Recovery Points (Verify)"),
+                },
+            ),
+            (
+                Mode.IMAGE_EXPLORER,
+                {
+                    "page": "image_explorer_step2_vbox1",
+                    "frame": "image_explorer_step2_frame",
+                    "container": "image_explorer_step2_content_vbox",
+                    "after": "image_explorer_step2_scrolledwindow",
+                    "treeselection": "image_explorer_image_selection_treeselection",
+                    "labels": ("image_explorer_step2_text", "image_explorer_step2_text1"),
+                    "title": _("Recovery Point (Image Explorer)"),
+                },
+            ),
+        ]
+
+    def _init_recovery_point_panels(self):
+        self.rp_panels = {}
+        self.selected_recovery_point = None
+        self._rp_rebuilding = False
+        for mode, spec in self._recovery_point_panel_specs():
+            try:
+                panel = self._build_recovery_point_panel(mode, spec)
+            except Exception:
+                traceback.print_exc()
+                panel = None
+            if panel is not None:
+                self.rp_panels[mode] = panel
+
+    def _build_recovery_point_panel(self, mode, spec):
+        container = self._get_builder_object(spec["container"])
+        if container is None or not hasattr(container, "pack_start"):
+            return None
+        esc = GObject.markup_escape_text
+        frame = Gtk.Frame()
+        title = Gtk.Label()
+        title.set_markup("<b>" + esc(spec["title"]) + "</b>")
+        frame.set_label_widget(title)
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        vbox.set_border_width(6)
+
+        intro = Gtk.Label()
+        intro.set_xalign(0.0)
+        intro.set_line_wrap(True)
+        intro.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        vbox.pack_start(intro, False, False, 0)
+
+        scope_box = None
+        scope_radios = collections.OrderedDict()
+        if mode == Mode.VERIFY:
+            scope_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+            radio_all = Gtk.RadioButton.new_with_label_from_widget(
+                None, _("Verify all recovery points in this folder (default)")
+            )
+            radio_one = Gtk.RadioButton.new_with_label_from_widget(
+                radio_all, _("Verify only the selected recovery point")
+            )
+            scope_box.pack_start(radio_all, False, False, 0)
+            scope_box.pack_start(radio_one, False, False, 0)
+            scope_radios["all"] = radio_all
+            scope_radios["one"] = radio_one
+            radio_all.connect("toggled", self._on_recovery_point_scope_toggled, mode, "all")
+            radio_one.connect("toggled", self._on_recovery_point_scope_toggled, mode, "one")
+            vbox.pack_start(scope_box, False, False, 0)
+
+        rows_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        rows_box.set_border_width(4)
+        viewport = Gtk.Viewport()
+        viewport.set_shadow_type(Gtk.ShadowType.NONE)
+        viewport.add(rows_box)
+        scrolled = Gtk.ScrolledWindow()
+        # Never a horizontal scrollbar: the Base / Folder / Notes columns are
+        # ellipsized (full text in their tooltips) and share the free width.
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scrolled.set_shadow_type(Gtk.ShadowType.IN)
+        # Up to ~6 points visible; longer timelines scroll inside the panel.
+        scrolled.set_min_content_height(112)
+        scrolled.set_max_content_height(180)
+        scrolled.set_propagate_natural_height(True)
+        scrolled.set_overlay_scrolling(False)
+        scrolled.add(viewport)
+        vbox.pack_start(scrolled, False, False, 0)
+
+        hint = Gtk.Label()
+        hint.set_xalign(0.0)
+        hint.set_line_wrap(True)
+        hint.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        vbox.pack_start(hint, False, False, 0)
+
+        frame.add(vbox)
+        frame.set_margin_start(30)
+        frame.set_margin_end(30)
+        frame.set_margin_bottom(6)
+        container.pack_start(frame, False, False, 0)
+        anchor = self._get_builder_object(spec["after"])
+        children = container.get_children()
+        if anchor is not None and anchor in children:
+            container.reorder_child(frame, children.index(anchor) + 1)
+        vbox.show_all()
+        frame.set_no_show_all(True)
+        frame.set_visible(False)
+
+        panel = {
+            "mode": mode,
+            "spec": spec,
+            "frame": frame,
+            "title": title,
+            "intro": intro,
+            "scope_box": scope_box,
+            "scope_radios": scope_radios,
+            "scope": "all",
+            "scrolled": scrolled,
+            "rows_box": rows_box,
+            "hint": hint,
+            "radios": collections.OrderedDict(),
+            "root_key": None,
+            "root_keys": [],
+            "points": [],
+            "selected_key": None,
+            "label_padding": {},
+        }
+        treeselection = self._get_builder_object(spec["treeselection"])
+        if treeselection is not None and hasattr(treeselection, "connect"):
+            treeselection.connect(
+                "changed", lambda _sel, m=mode: self.refresh_recovery_point_panel(m)
+            )
+        self._init_recovery_point_fit(panel)
+        return panel
+
+    def _init_recovery_point_fit(self, panel):
+        """Keep the Step 2 table AND the panel inside the visible viewport (1280x720).
+
+        The wizard pages sit in one vertically scrolling viewport whose height is
+        the tallest page of every mode (Restore Step 4 / Clone need ~520 px), and
+        the Step 2 image table expands into all of it, so at 720p the panel would
+        start below the fold. While the panel is visible the Step 2 frame and its
+        table stop expanding and get heights that fit the visible part; when it is
+        hidden the Glade packing is restored unchanged. Skipped without real GTK
+        widgets (headless tests).
+        """
+        panel["fit"] = None
+        panel["fit_pending"] = False
+        spec = panel["spec"]
+        main_vbox = self._get_builder_object("main_vbox")
+        page = self._get_builder_object(spec["page"])
+        frame = self._get_builder_object(spec["frame"])
+        content = self._get_builder_object(spec["container"])
+        table = self._get_builder_object(spec["after"])
+        if None in (main_vbox, page, frame, content, table):
+            return
+        if not hasattr(main_vbox, "get_allocated_height"):
+            return
+        viewport = main_vbox.get_parent()
+        main_scrolled = viewport.get_parent() if viewport is not None else None
+        if main_scrolled is None or not hasattr(main_scrolled, "get_allocated_height"):
+            return
+        try:
+            panel["fit"] = {
+                "main_scrolled": main_scrolled,
+                "page": page,
+                "frame": frame,
+                "content": content,
+                "table": table,
+                "frame_expand": page.child_get_property(frame, "expand"),
+                "table_expand": content.child_get_property(table, "expand"),
+                "table_min_content": table.get_min_content_height(),
+                "list_min_content": panel["scrolled"].get_min_content_height(),
+                "list_max_content": panel["scrolled"].get_max_content_height(),
+                # (widget, margin side, original, compact value while the panel is shown)
+                "margins": [
+                    (content, "top", content.get_margin_top(), 4),
+                    (content, "bottom", content.get_margin_bottom(), 4),
+                    (frame, "bottom", frame.get_margin_bottom(), 4),
+                ],
+            }
+            main_scrolled.connect("size-allocate", self._queue_recovery_point_fit, panel)
+            page.connect("size-allocate", self._queue_recovery_point_fit, panel)
+        except Exception:
+            traceback.print_exc()
+            panel["fit"] = None
+
+    def _apply_recovery_point_layout(self, panel, visible):
+        fit = panel.get("fit")
+        if fit is None:
+            return
+        try:
+            fit["page"].child_set_property(
+                fit["frame"], "expand", False if visible else fit["frame_expand"]
+            )
+            fit["content"].child_set_property(
+                fit["table"], "expand", False if visible else fit["table_expand"]
+            )
+            for widget, side, original, compact in fit["margins"]:
+                getattr(widget, "set_margin_" + side)(compact if visible else original)
+            if not visible:
+                fit["table"].set_min_content_height(fit["table_min_content"])
+                panel["scrolled"].set_max_content_height(fit["list_max_content"])
+                panel["scrolled"].set_min_content_height(fit["list_min_content"])
+        except Exception:
+            traceback.print_exc()
+        if visible:
+            self._queue_recovery_point_fit(None, None, panel)
+
+    def _queue_recovery_point_fit(self, _widget, _alloc, panel):
+        if panel.get("fit") is not None and not panel.get("fit_pending"):
+            panel["fit_pending"] = True
+            GLib.idle_add(self._fit_recovery_point_panel, panel)
+
+    def _fit_recovery_point_panel(self, panel):
+        panel["fit_pending"] = False
+        fit = panel.get("fit")
+        if fit is None or not panel["frame"].get_visible():
+            return False
+        try:
+            page, table, lst = fit["page"], fit["table"], panel["scrolled"]
+            width = page.get_allocated_width()
+            if not page.get_mapped() or width <= 1:
+                return False
+            banner = self._get_builder_object("banner_image_eventbox")
+            banner_h = banner.get_allocated_height() if banner is not None else 0
+            visible = fit["main_scrolled"].get_allocated_height() - banner_h - 6
+            page_min = page.get_preferred_height_for_width(width)[0]
+            table_cur = max(table.get_min_content_height(), 0)
+            list_cur = max(lst.get_min_content_height(), 0)
+            # Height of everything except the two scrollable content areas.
+            others = page_min - table_cur - list_cur
+            room = visible - others
+            rows_natural = panel["rows_box"].get_preferred_height_for_width(
+                max(1, lst.get_allocated_width())
+            )[1]
+            # Recovery points first (up to the configured maximum), the image
+            # table keeps at least ~3 rows; below that both shrink to a floor.
+            list_target = min(rows_natural, fit["list_max_content"], max(72, room - 110))
+            table_target = max(56, room - list_target)
+            if abs(list_target - list_cur) > 2:
+                # GTK requires min <= max at every step.
+                if list_target < list_cur:
+                    lst.set_min_content_height(list_target)
+                    lst.set_max_content_height(list_target)
+                else:
+                    lst.set_max_content_height(list_target)
+                    lst.set_min_content_height(list_target)
+            if abs(table_target - table_cur) > 2:
+                table.set_min_content_height(table_target)
+            # A short table must still show the selected backup-set row.
+            sel = self._get_builder_object(panel["spec"]["treeselection"])
+            if sel is not None and hasattr(sel, "get_tree_view"):
+                _model, paths = sel.get_selected_rows()
+                if paths:
+                    sel.get_tree_view().scroll_to_cell(paths[0], None, False, 0.0, 0.0)
+        except Exception:
+            traceback.print_exc()
+        return False
+
+    def _get_selected_image_row_keys(self, treeselection_id):
+        try:
+            list_store, iters = self.get_rows(treeselection_id)
+            return [list_store.get(it, 0)[0] for it in iters]
+        except Exception:
+            traceback.print_exc()
+            return []
+
+    def refresh_recovery_point_panels(self, preserve_selection=True):
+        for mode in list((getattr(self, "rp_panels", None) or {}).keys()):
+            self.refresh_recovery_point_panel(mode, preserve_selection=preserve_selection)
+
+    def refresh_recovery_point_panel(self, mode, preserve_selection=True):
+        """Show / rebuild / hide the panel of `mode` for its current Step 2 selection."""
+        panel = (getattr(self, "rp_panels", None) or {}).get(mode)
+        if panel is None:
+            return
+        ifq = getattr(self, "image_folder_query", None)
+        root_keys = self._get_selected_image_row_keys(panel["spec"]["treeselection"])
+        if len(root_keys) == 1:
+            points = recovery_points_for_root(ifq, root_keys[0])
+            if points:
+                same_root = preserve_selection and panel["root_key"] == root_keys[0]
+                keys = [p["key"] for p in points]
+                selected = panel["selected_key"] if same_root else None
+                if selected not in keys or not recovery_point_is_selectable(
+                    find_recovery_point(points, selected)
+                ):
+                    selected = default_recovery_point_key(
+                        points, prefer_full=(mode == Mode.IMAGE_EXPLORER)
+                    )
+                if not same_root:
+                    panel["scope"] = "all"
+                panel.update(
+                    root_key=root_keys[0], root_keys=list(root_keys),
+                    points=points, selected_key=selected,
+                )
+                self._rebuild_recovery_point_rows(mode)
+                self._set_recovery_point_panel_visible(panel, True)
+                return
+        elif len(root_keys) > 1 and mode == Mode.VERIFY:
+            multi = [k for k in root_keys if recovery_points_for_root(ifq, k)]
+            if multi:
+                panel.update(root_key=None, root_keys=list(root_keys), points=[],
+                             selected_key=None, scope="all")
+                self._rebuild_recovery_point_rows(mode)
+                self._set_recovery_point_panel_visible(panel, True)
+                return
+        panel.update(root_key=None, root_keys=list(root_keys), points=[], selected_key=None,
+                     scope="all")
+        self._rebuild_recovery_point_rows(mode)
+        self._set_recovery_point_panel_visible(panel, False)
+
+    def _set_recovery_point_panel_visible(self, panel, visible):
+        panel["frame"].set_visible(bool(visible))
+        self._apply_recovery_point_layout(panel, bool(visible))
+        # Step 2 labels keep their 20 px padding unless the panel needs the room
+        # (1280x720): the legacy layout is then exactly as before.
+        for name in panel["spec"].get("labels") or ():
+            label = self._get_builder_object(name)
+            if label is None or not hasattr(label, "set_padding"):
+                continue
+            try:
+                original = panel["label_padding"].get(name)
+                if original is None:
+                    original = panel["label_padding"][name] = tuple(label.get_padding())
+                label.set_padding(original[0], 4 if visible else original[1])
+            except Exception:
+                traceback.print_exc()
+
+    def _rebuild_recovery_point_rows(self, mode):
+        panel = self.rp_panels[mode]
+        esc = GObject.markup_escape_text
+        box = panel["rows_box"]
+        for child in list(box.get_children()):
+            box.remove(child)
+            child.destroy()
+        panel["radios"] = collections.OrderedDict()
+        points = panel["points"]
+        ifq = getattr(self, "image_folder_query", None)
+        if not points:
+            multi = [k for k in panel["root_keys"] if recovery_points_for_root(ifq, k)]
+            if mode == Mode.VERIFY and len(panel["root_keys"]) > 1 and multi:
+                total = len(expand_verify_image_keys(ifq, panel["root_keys"]))
+                panel["intro"].set_text(
+                    _(
+                        "{folders} folders selected ({multi} with several recovery points): every recovery point inside each selected folder is verified ({total} images, oldest first)."
+                    ).format(folders=len(panel["root_keys"]), multi=len(multi), total=total)
+                )
+                if panel["scope_box"] is not None:
+                    panel["scope_box"].set_visible(False)
+                panel["scrolled"].set_visible(False)
+                panel["hint"].set_visible(False)
+            return
+        intros = {
+            Mode.RESTORE: _(
+                "This backup-set folder contains {count} recovery points (newest first). Choose the point in time to restore:"
+            ),
+            Mode.VERIFY: _(
+                "This backup-set folder contains {count} recovery points (newest first)."
+            ),
+            Mode.IMAGE_EXPLORER: _(
+                "This backup-set folder contains {count} recovery points (newest first). Choose a Full point to mount:"
+            ),
+        }
+        panel["intro"].set_text(intros[mode].format(count=len(points)))
+        if panel["scope_box"] is not None:
+            panel["scope_box"].set_visible(True)
+        panel["scrolled"].set_visible(True)
+
+        grid = Gtk.Grid()
+        grid.set_column_spacing(18)
+        grid.set_row_spacing(1)
+        headers = (
+            _("Point in time"), _("Type"), _("Base"), _("Data"), _("Folder"), _("Notes"),
+        )
+        for col, text in enumerate(headers):
+            head = Gtk.Label()
+            head.set_markup("<small><b>" + esc(text) + "</b></small>")
+            head.set_xalign(0.0)
+            if col == 0:
+                head.set_margin_start(24)
+            grid.attach(head, col, 0, 1, 1)
+
+        # "(latest)" marks the newest COMPLETE point (the Restore default),
+        # never an interrupted one.
+        panel["latest_key"] = recovery_point_latest_key(points)
+        self._rp_rebuilding = True
+        try:
+            group = None
+            for row, point in enumerate(points, start=1):
+                time_text = str(point.get("display_time") or "?")
+                radio = Gtk.RadioButton.new_with_label_from_widget(group, time_text)
+                group = group or radio
+                child = radio.get_child() if hasattr(radio, "get_child") else None
+                if child is not None and hasattr(child, "set_markup"):
+                    child.set_markup(
+                        "<b>" + esc(time_text) + "</b>"
+                        + (
+                            " <small>(" + esc(_("latest")) + ")</small>"
+                            if point.get("key") == panel["latest_key"]
+                            else ""
+                        )
+                    )
+                tooltip = point.get("dir") or ""
+                if not recovery_point_is_complete(point):
+                    tooltip += "\n" + _("Incomplete: {reason}").format(
+                        reason=point.get("incomplete_reason") or "?"
+                    )
+                radio.set_tooltip_text(tooltip)
+                # An incomplete differential point cannot be rebuilt at all.
+                radio.set_sensitive(recovery_point_is_selectable(point))
+                size = recovery_point_data_bytes(point.get("dir"))
+                cells = [
+                    recovery_point_kind_tag(point),
+                    recovery_point_base_text(point) or "—",
+                    (Utility.human_readable_filesize(size) if size is not None else "?"),
+                    recovery_point_folder_text(point),
+                    point.get("notes") or "",
+                ]
+                grid.attach(radio, 0, row, 1, 1)
+                for col, text in enumerate(cells, start=1):
+                    cell = Gtk.Label()
+                    cell.set_tooltip_text(text)
+                    if (col == 2 and point.get("base_missing")) or (
+                        col == 1 and not recovery_point_is_complete(point)
+                    ):
+                        cell.set_markup("<b>" + esc(text) + "</b>")
+                    else:
+                        cell.set_text(text)
+                    cell.set_xalign(0.0)
+                    # Base / Folder / Notes give way first on narrow windows or
+                    # wide fonts (Live ISO): ellipsized, never wider than the panel.
+                    if col in SEEKZILLA_RP_ELLIPSIZED_COLUMNS:
+                        min_chars, mode_name = SEEKZILLA_RP_ELLIPSIZED_COLUMNS[col]
+                        cell.set_ellipsize(getattr(Pango.EllipsizeMode, mode_name))
+                        cell.set_width_chars(min_chars)
+                    if col == 5:
+                        cell.set_hexpand(True)
+                    grid.attach(cell, col, row, 1, 1)
+                panel["radios"][point["key"]] = radio
+                radio.connect("toggled", self._on_recovery_point_toggled, mode, point["key"])
+            selected = panel["radios"].get(panel["selected_key"])
+            if selected is not None:
+                selected.set_active(True)
+            scope_radio = (panel["scope_radios"] or {}).get(panel["scope"])
+            if scope_radio is not None:
+                scope_radio.set_active(True)
+        finally:
+            self._rp_rebuilding = False
+        box.pack_start(grid, False, False, 0)
+        grid.show_all()
+        self._update_recovery_point_hint(mode)
+        try:
+            GLib.idle_add(self._scroll_recovery_point_into_view, mode)
+        except Exception:
+            traceback.print_exc()
+
+    def _scroll_recovery_point_into_view(self, mode):
+        """Scroll the point list so the selected row is visible (real GTK only)."""
+        panel = (getattr(self, "rp_panels", None) or {}).get(mode)
+        if not panel:
+            return False
+        radio = (panel.get("radios") or {}).get(panel.get("selected_key"))
+        scrolled = panel.get("scrolled")
+        if radio is None or scrolled is None or not hasattr(scrolled, "get_vadjustment"):
+            return False
+        try:
+            viewport = scrolled.get_child()
+            coords = radio.translate_coordinates(viewport.get_child(), 0, 0)
+            if coords is None:
+                return False
+            y = coords[1]
+            height = radio.get_allocated_height()
+            adj = scrolled.get_vadjustment()
+            top, page = adj.get_value(), adj.get_page_size()
+            if y < top:
+                adj.set_value(max(0, y - 2))
+            elif y + height > top + page:
+                adj.set_value(min(adj.get_upper() - page, y + height - page + 2))
+        except Exception:
+            traceback.print_exc()
+        return False
+
+    def _on_recovery_point_toggled(self, radio, mode, key):
+        if getattr(self, "_rp_rebuilding", False) or not radio.get_active():
+            return
+        panel = self.rp_panels.get(mode)
+        if panel is None:
+            return
+        panel["selected_key"] = key
+        if mode == Mode.VERIFY and panel["scope"] != "one":
+            # Picking a single point means "verify only this one".
+            one = panel["scope_radios"].get("one")
+            if one is not None:
+                one.set_active(True)
+        self._update_recovery_point_hint(mode)
+
+    def _on_recovery_point_scope_toggled(self, radio, mode, scope):
+        if getattr(self, "_rp_rebuilding", False) or not radio.get_active():
+            return
+        panel = self.rp_panels.get(mode)
+        if panel is None:
+            return
+        panel["scope"] = scope
+        self._update_recovery_point_hint(mode)
+
+    def _update_recovery_point_hint(self, mode):
+        panel = self.rp_panels[mode]
+        esc = GObject.markup_escape_text
+        hint = panel["hint"]
+        point = find_recovery_point(panel["points"], panel["selected_key"])
+        if point is None:
+            hint.set_text("")
+            hint.set_visible(False)
+            return
+        is_diff = point.get("kind") == "diff"
+        skipped = incomplete_diff_point_count(panel["points"])
+        skipped_text = ""
+        if skipped:
+            skipped_text = " " + _(
+                "{n} incomplete differential point(s) (interrupted backups) cannot be used and are skipped."
+            ).format(n=skipped)
+        if not recovery_point_is_selectable(point):
+            text = "<b>" + esc(_(
+                "This differential point is incomplete ({reason}) and cannot be used. Choose another point."
+            ).format(reason=point.get("incomplete_reason") or "?")) + "</b>"
+        elif mode == Mode.RESTORE and not recovery_point_is_complete(point):
+            text = "<b>" + esc(_(
+                "Warning: this Full point is INCOMPLETE ({reason}). Only the partitions that were saved can be restored; choose a complete point to restore the whole drive."
+            ).format(reason=point.get("incomplete_reason") or "?")) + "</b>"
+        elif mode == Mode.RESTORE:
+            if is_diff and point.get("base_missing"):
+                text = "<b>" + esc(_(
+                    "The Base of this differential point was not found: restoring it will fail. Choose another point or copy the Base folder back."
+                )) + "</b>"
+            elif is_diff:
+                text = esc(_(
+                    "Restores {point}: rebuilt from its Base plus the differential data."
+                ).format(point=recovery_point_summary(point)))
+            else:
+                text = esc(_("Restores {point} (standalone full image).").format(
+                    point=recovery_point_summary(point)))
+        elif mode == Mode.VERIFY:
+            if panel["scope"] == "one":
+                text = esc(_("Only {point} will be verified.").format(
+                    point=recovery_point_summary(point)))
+            else:
+                text = esc(_(
+                    "All {count} recovery points of this folder will be verified (oldest first)."
+                ).format(count=len(panel["points"]) - skipped) + skipped_text)
+        else:
+            if is_diff:
+                text = "<b>" + esc(_(
+                    "Image Explorer cannot mount a differential point directly (it needs its Base). Choose a [Full] point to mount it."
+                )) + "</b>"
+            else:
+                text = esc(_("Mounts {point}.").format(point=recovery_point_summary(point)))
+                if not recovery_point_is_complete(point):
+                    text = "<b>" + esc(_(
+                        "Warning: this Full point is INCOMPLETE ({reason}); some partitions are missing."
+                    ).format(reason=point.get("incomplete_reason") or "?")) + "</b>"
+                else:
+                    text += esc(skipped_text)
+        # Warnings are bold; plain explanations are small.
+        hint.set_markup(text if text.startswith("<b>") else "<small>" + text + "</small>")
+        hint.set_visible(True)
+
+    def get_selected_recovery_point(self, mode, key):
+        panel = (getattr(self, "rp_panels", None) or {}).get(mode)
+        if panel is None:
+            return None
+        return find_recovery_point(panel["points"], key)
+
+    def get_recovery_point_image_key(self, mode, root_key):
+        """(image key to use, error) for the Step 2 row `root_key`.
+
+        A folder with a single point (legacy / upstream image) returns
+        `root_key` unchanged. For a multi-point backup set the key of the point
+        chosen on the panel is returned; when the panel does not show this
+        folder's current timeline (should not happen: it follows the selection
+        and every rescan), it is refreshed and an error asks the user to check
+        the selection instead of silently using another point.
+        """
+        points = recovery_points_for_root(getattr(self, "image_folder_query", None), root_key)
+        panel = (getattr(self, "rp_panels", None) or {}).get(mode)
+        if not points or panel is None:
+            return root_key, None
+        keys = [p["key"] for p in points]
+        if (
+            panel["root_key"] != root_key
+            or [p["key"] for p in panel["points"]] != keys
+            or panel["selected_key"] not in keys
+            or not recovery_point_is_selectable(find_recovery_point(points, panel["selected_key"]))
+        ):
+            self.refresh_recovery_point_panel(mode, preserve_selection=False)
+            return None, _(
+                "The list of recovery points was refreshed. Check the selected recovery point, then press Next again."
+            )
+        return panel["selected_key"], None
+
+    def get_verify_image_keys(self, root_keys):
+        """(image keys to verify, error) for the selected Verify Step 2 rows."""
+        ifq = getattr(self, "image_folder_query", None)
+        root_keys = list(root_keys or [])
+        panel = (getattr(self, "rp_panels", None) or {}).get(Mode.VERIFY)
+        only_key = None
+        if (
+            len(root_keys) == 1
+            and panel is not None
+            and panel["scope"] == "one"
+            and recovery_points_for_root(ifq, root_keys[0])
+        ):
+            only_key, error = self.get_recovery_point_image_key(Mode.VERIFY, root_keys[0])
+            if error is not None:
+                return [], error
+        return expand_verify_image_keys(ifq, root_keys, only_key=only_key), None
+
+    # ------------------------------------------------------------------
     # SeekZilla v2.2: Backup Mode & Differential Base (Step 4)
     # ------------------------------------------------------------------
 
@@ -2938,155 +4115,238 @@ class Handler:
             container.reorder_child(widget, children.index(anchor))
 
     def _init_differential_backup_ui(self):
-        """Inject the "Backup Mode & Differential Base" frame into Step 4.
+        """Build the SeekZilla v2.3 per-drive Backup-Set cards on Backup Step 4.
 
-        Built programmatically inside `backup_step4_contentvbox`, right above
-        `backup_step4_when_ready_label` (no Glade edits / widget IDs change);
-        silently skipped when the container is absent (minimal test builders).
-        `self.diff_checkbutton` is the Differential radio button
-        (Gtk.RadioButton subclasses Gtk.CheckButton, so get_active() /
-        "toggled" keep working for existing callers).
+        Built programmatically inside `backup_step4_contentvbox` (no Glade edits
+        / widget IDs change), right below the destination folder row. The old
+        read-only image table of Step 4 (`backup_step4_text2`, the parent
+        ScrolledWindow of `backup_step4_destination_folder_image_files_treeview`
+        and `backup_step4_when_ready_label`) is hidden; the shared `image_list`
+        model and the Restore / Verify / Image Explorer tables are untouched.
+        Silently skipped when the container is absent (minimal test builders).
         """
         self.diff_selection = None
-        self.diff_base_candidates = []
-        self.diff_custom_candidate = None
-        self.diff_custom_dir = None
-        self.diff_checkbutton = None
-        self.diff_full_radiobutton = None
-        self.diff_base_combobox = None
-        self.diff_browse_button = None
-        self.diff_build_bhash_button = None
-        self.diff_status_label = None
-        self.diff_preview_label = None
-        self.diff_preview_scrolled = None
         self.diff_compression_warning_label = None
         self.diff_bhash_build_in_progress = False
-        self._diff_last_parent_dir = None
+        self.bset_scan = None
+        self.bset_entries_by_drive = collections.OrderedDict()
+        self.bset_choices = collections.OrderedDict()
+        self.bset_confirmed_choices = None
+        self.bset_cards = collections.OrderedDict()
+        self.bset_section = None
+        self.bset_cards_box = None
+        self.bset_scrolled = None
+        self.bset_batch_box = None
+        self.bset_batch_label = None
+        self.bset_batch_button = None
+        self.bset_status_label = None
+        self.bset_dest_problem_label = None
+        self.bset_footer_label = None
+        self.backup_destination_plan = None
+        self.backup_step5_preview_label = None
+        self._bset_rebuilding = False
+        self._bset_last_parent_dir = None
+        self._bset_user_choice_drives = set()
+        self._legacy_step4_tree_scrolled = None
         self._init_diff_compression_warning_label()
+        self._init_backup_step5_preview()
         container = self._get_builder_object("backup_step4_contentvbox")
         if container is None or not hasattr(container, "pack_start"):
             return
         try:
-            frame = Gtk.Frame(label=_("Backup Mode & Differential Base"))
-            vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-            vbox.set_border_width(4)
-            radio_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
-            radio_full = Gtk.RadioButton.new_with_label_from_widget(
-                None, _("Full Backup (standalone baseline)")
-            )
-            radio_diff = Gtk.RadioButton.new_with_label_from_widget(
-                radio_full,
-                _("Differential Backup (changed 1 MiB blocks vs. base)"),
-            )
-            for radio in (radio_full, radio_diff):
-                child = radio.get_child()
-                if isinstance(child, Gtk.Label):
-                    child.set_xalign(0.0)
-            radio_full.set_active(True)
-            radio_row.pack_start(radio_full, False, False, 0)
-            radio_row.pack_start(radio_diff, False, False, 0)
+            section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
 
-            hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            hbox.set_no_show_all(True)
-            combobox = Gtk.ComboBoxText()
-            combobox.set_hexpand(True)
-            # Long folder names must never widen the window past 1280 px.
-            for cell in combobox.get_cells():
-                cell.set_property("ellipsize", Pango.EllipsizeMode.END)
-            browse_button = Gtk.Button(label=_("Other folder..."))
-            browse_button.set_tooltip_text(
-                _("Pick a full backup base stored in a different folder")
-            )
-            build_button = Gtk.Button(label=_("Build Base Index (.rzbhash)..."))
-            build_button.set_tooltip_text(
+            # Batch "build all" row: only shown while >= 1 drive uses a
+            # differential base that is missing .rzbhash index files.
+            batch_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            batch_box.set_no_show_all(True)
+            batch_label = Gtk.Label()
+            batch_label.set_xalign(0.0)
+            batch_label.set_line_wrap(True)
+            batch_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            batch_button = Gtk.Button(label=_("Build All Missing Indexes (.rzbhash)..."))
+            batch_button.set_tooltip_text(
                 _(
-                    "Read the selected full backup (read-only) and create the missing Info-bhash-<partition>.rzbhash index files next to it."
+                    "Read the differential bases of every drive (read-only) and create their missing Info-bhash-<partition>.rzbhash index files."
                 )
             )
-            build_button.set_no_show_all(True)
-            hbox.pack_start(combobox, True, True, 0)
-            hbox.pack_start(browse_button, False, False, 0)
-            hbox.pack_start(build_button, False, False, 0)
-            combobox.show()
-            browse_button.show()
+            batch_box.pack_start(batch_label, True, True, 0)
+            batch_box.pack_start(batch_button, False, False, 0)
+            batch_label.show()
+            batch_button.show()
 
             status_label = Gtk.Label()
             status_label.set_xalign(0.0)
             status_label.set_line_wrap(True)
             status_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            status_label.set_no_show_all(True)
 
-            preview_label = Gtk.Label()
-            preview_label.set_xalign(0.0)
-            preview_label.set_yalign(0.0)
-            preview_label.set_margin_start(4)
-            preview_label.set_margin_end(4)
+            # Shown when the destination folder is (inside) a backup folder.
+            dest_problem_label = Gtk.Label()
+            dest_problem_label.set_xalign(0.0)
+            dest_problem_label.set_line_wrap(True)
+            dest_problem_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            dest_problem_label.set_no_show_all(True)
+
+            # One card per selected drive inside a vertically scrollable area:
+            # never wider than the window (labels wrap / ellipsize).
+            cards_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            cards_box.set_border_width(4)
             viewport = Gtk.Viewport()
             viewport.set_shadow_type(Gtk.ShadowType.NONE)
-            viewport.add(preview_label)
+            viewport.add(cards_box)
             scrolled = Gtk.ScrolledWindow()
-            scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+            scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
             scrolled.set_shadow_type(Gtk.ShadowType.IN)
-            scrolled.set_min_content_height(110)
+            scrolled.set_min_content_height(SEEKZILLA_BSET_CARDS_MIN_HEIGHT)
+            scrolled.set_vexpand(True)
+            # A permanent scrollbar makes "more drives below" obvious at 720p.
+            scrolled.set_overlay_scrolling(False)
             scrolled.add(viewport)
-            # Only shown while the Differential radio is active.
-            scrolled.set_no_show_all(True)
-            viewport.show()
-            preview_label.show()
 
-            vbox.pack_start(radio_row, False, False, 0)
-            vbox.pack_start(hbox, False, False, 0)
-            vbox.pack_start(status_label, False, False, 0)
-            vbox.pack_start(scrolled, True, True, 0)
-            frame.add(vbox)
-            container.pack_start(frame, False, True, 2)
+            footer = Gtk.Label()
+            footer.set_xalign(0.0)
+            footer.set_line_wrap(True)
+            footer.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+
+            section.pack_start(dest_problem_label, False, False, 0)
+            section.pack_start(batch_box, False, False, 0)
+            section.pack_start(status_label, False, False, 0)
+            section.pack_start(scrolled, True, True, 0)
+            section.pack_start(footer, False, False, 0)
+            container.pack_start(section, True, True, 2)
             self._insert_before_widget(
-                container, frame, self._get_builder_object("backup_step4_when_ready_label")
+                container, section, self._get_builder_object("backup_step4_text2")
             )
+            batch_button.connect("clicked", self._on_build_all_missing_indexes_clicked)
+            section.show_all()
+            self.bset_section = section
+            self.bset_cards_box = cards_box
+            self.bset_scrolled = scrolled
+            self.bset_batch_box = batch_box
+            self.bset_batch_label = batch_label
+            self.bset_batch_button = batch_button
+            self.bset_status_label = status_label
+            self.bset_dest_problem_label = dest_problem_label
+            self.bset_footer_label = footer
+            self._hide_legacy_backup_step4_table(container)
             self._compact_backup_step4_labels()
-
-            radio_diff.connect("toggled", self._on_differential_toggled)
-            combobox.connect("changed", self._on_differential_base_changed)
-            browse_button.connect("clicked", self._on_differential_browse_clicked)
-            build_button.connect("clicked", self._on_build_base_index_clicked)
-            frame.show_all()
-            self.diff_frame = frame
-            self.diff_base_hbox = hbox
-            self.diff_full_radiobutton = radio_full
-            self.diff_checkbutton = radio_diff
-            self.diff_base_combobox = combobox
-            self.diff_browse_button = browse_button
-            self.diff_build_bhash_button = build_button
-            self.diff_status_label = status_label
-            self.diff_preview_label = preview_label
-            self.diff_preview_scrolled = scrolled
-            self._update_differential_widgets()
+            self._init_backup_step4_fit_to_viewport()
+            self._rebuild_backup_set_cards()
         except Exception:
             traceback.print_exc()
-            self.diff_frame = None
-            self.diff_base_hbox = None
-            self.diff_full_radiobutton = None
-            self.diff_checkbutton = None
-            self.diff_base_combobox = None
-            self.diff_browse_button = None
-            self.diff_build_bhash_button = None
-            self.diff_status_label = None
-            self.diff_preview_label = None
-            self.diff_preview_scrolled = None
+            self.bset_section = None
+            self.bset_cards_box = None
+            self.bset_scrolled = None
+            self.bset_batch_box = None
+            self.bset_batch_label = None
+            self.bset_batch_button = None
+            self.bset_status_label = None
+            self.bset_footer_label = None
+
+    def _init_backup_step4_fit_to_viewport(self):
+        """Keep the whole Step 4 frame inside the visible part of the main window.
+
+        The wizard pages live in a vertically scrolling viewport whose height is
+        the tallest page of ANY mode (Restore / Clone already need ~520 px), so
+        at 1280x720 an expanding Step 4 would push its footer below the fold.
+        Instead the Step 4 frame keeps its natural height and the card list gets
+        exactly the remaining visible height (it scrolls internally). Skipped
+        when the real GTK widgets are not available (headless tests).
+        """
+        self._bset_main_scrolled = None
+        self._bset_fit_pending = False
+        main_vbox = self._get_builder_object("main_vbox")
+        page = self._get_builder_object("backup_step4_vbox")
+        frame = self._get_builder_object("backup_step4_frame")
+        if main_vbox is None or page is None or frame is None:
+            return
+        if not hasattr(main_vbox, "get_allocated_height"):
+            return
+        viewport = main_vbox.get_parent()
+        main_scrolled = viewport.get_parent() if viewport is not None else None
+        if main_scrolled is None or not hasattr(main_scrolled, "get_allocated_height"):
+            return
+        try:
+            page.child_set_property(frame, "expand", False)
+            self.bset_section.get_parent().child_set_property(
+                self.bset_section, "expand", False
+            )
+            self.bset_scrolled.set_vexpand(False)
+            self._bset_main_scrolled = main_scrolled
+            main_scrolled.connect("size-allocate", self._queue_backup_step4_fit)
+            page.connect("size-allocate", self._queue_backup_step4_fit)
+        except Exception:
+            traceback.print_exc()
+            self._bset_main_scrolled = None
+
+    def _queue_backup_step4_fit(self, *_args):
+        if not getattr(self, "_bset_fit_pending", False):
+            self._bset_fit_pending = True
+            GLib.idle_add(self._fit_backup_step4_cards)
+
+    def _fit_backup_step4_cards(self):
+        self._bset_fit_pending = False
+        main_scrolled = getattr(self, "_bset_main_scrolled", None)
+        scrolled = getattr(self, "bset_scrolled", None)
+        page = self._get_builder_object("backup_step4_vbox")
+        banner = self._get_builder_object("banner_image_eventbox")
+        if main_scrolled is None or scrolled is None or page is None:
+            return False
+        try:
+            width = page.get_allocated_width()
+            if not page.get_mapped() or width <= 1:
+                # Hidden page (e.g. the window was resized on another step):
+                # drop the old height so it cannot keep the whole wizard tall;
+                # the next size-allocate of the visible page fits it again.
+                if scrolled.get_min_content_height() > SEEKZILLA_BSET_CARDS_MIN_HEIGHT:
+                    scrolled.set_min_content_height(SEEKZILLA_BSET_CARDS_MIN_HEIGHT)
+                return False
+            visible = main_scrolled.get_allocated_height()
+            banner_h = banner.get_allocated_height() if banner is not None else 0
+            page_min, _page_nat = page.get_preferred_height_for_width(width)
+            cards_min, _cards_nat = scrolled.get_preferred_height_for_width(
+                max(1, scrolled.get_allocated_width())
+            )
+            current = scrolled.get_min_content_height()
+            # Space used by everything except the card list's content area.
+            others = page_min - cards_min
+            border = max(0, cards_min - max(current, 0))
+            target = max(110, visible - banner_h - others - border - 6)
+            if abs(target - current) > 2:
+                scrolled.set_min_content_height(target)
+        except Exception:
+            traceback.print_exc()
+        return False
+
+    def _hide_legacy_backup_step4_table(self, container):
+        """Hide the old read-only Step 4 image table (Backup Step 4 widgets only)."""
+        widgets = [
+            self._get_builder_object("backup_step4_text2"),
+            self._get_builder_object("backup_step4_when_ready_label"),
+        ]
+        treeview = self._get_builder_object(
+            "backup_step4_destination_folder_image_files_treeview"
+        )
+        if treeview is not None and hasattr(treeview, "get_parent"):
+            tree_scrolled = treeview.get_parent()
+            # Only the ScrolledWindow directly packed in Step 4's content box.
+            if tree_scrolled is not None and tree_scrolled.get_parent() is container:
+                self._legacy_step4_tree_scrolled = tree_scrolled
+                widgets.append(tree_scrolled)
+        for widget in widgets:
+            if widget is None or not hasattr(widget, "set_visible"):
+                continue
+            try:
+                widget.set_no_show_all(True)
+                widget.set_visible(False)
+            except Exception:
+                traceback.print_exc()
 
     def _compact_backup_step4_labels(self):
-        """Reduce the 20 px vertical padding and 15 px margins on Step 4.
-
-        Keeps the existing-images table spacious (expand=True) in Full mode on
-        1080p screens while still fitting cleanly at 1280x720.
-        """
-        for name in (
-            "backup_step4_text",
-            "backup_step4_text2",
-            "backup_step4_when_ready_label",
-        ):
-            label = self._get_builder_object(name)
-            if label is None or not hasattr(label, "set_padding"):
-                continue
+        """Reduce the 20 px vertical padding and 15 px margins on Step 4 (fits 1280x720)."""
+        label = self._get_builder_object("backup_step4_text")
+        if label is not None and hasattr(label, "set_padding"):
             try:
                 xpad, _ypad = label.get_padding()
                 label.set_padding(xpad, 2)
@@ -3103,21 +4363,34 @@ class Handler:
                     widget.set_margin_bottom(4)
                 except Exception:
                     traceback.print_exc()
-        treeview = self._get_builder_object(
-            "backup_step4_destination_folder_image_files_treeview"
-        )
-        self._diff_step4_images_scrolled = None
-        if treeview is not None and hasattr(treeview, "get_parent"):
-            try:
-                tree_scrolled = treeview.get_parent()
-                if tree_scrolled is not None:
-                    self._diff_step4_images_scrolled = tree_scrolled
-                    if hasattr(tree_scrolled, "set_margin_bottom"):
-                        tree_scrolled.set_margin_bottom(4)
-                    if hasattr(tree_scrolled, "set_min_content_height"):
-                        tree_scrolled.set_min_content_height(100)
-            except Exception:
-                traceback.print_exc()
+
+    def _init_backup_step5_preview(self):
+        """Step 5: live per-drive destination preview below the `backup_name` entry."""
+        container = self._get_builder_object("backup_step5_content_vbox")
+        if container is None or not hasattr(container, "pack_start"):
+            return
+        try:
+            label = Gtk.Label()
+            label.set_xalign(0.0)
+            label.set_yalign(0.0)
+            label.set_line_wrap(True)
+            label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            label.set_selectable(True)
+            label.set_margin_start(4)
+            label.set_margin_top(4)
+            label.set_margin_bottom(8)
+            container.pack_start(label, False, False, 0)
+            self._insert_before_widget(
+                container, label, self._get_builder_object("backup_step5_text1")
+            )
+            label.show()
+            self.backup_step5_preview_label = label
+            entry = self._get_builder_object("backup_name")
+            if entry is not None and hasattr(entry, "connect"):
+                entry.connect("changed", lambda _entry: self._update_backup_step5_preview())
+        except Exception:
+            traceback.print_exc()
+            self.backup_step5_preview_label = None
 
     def _init_diff_compression_warning_label(self):
         """Step 6 hint: differential backups need zstd or gzip compression."""
@@ -3183,28 +4456,24 @@ class Handler:
         """ImageFolderQuery finished scanning (GTK main thread)."""
         if self.mode == Mode.BACKUP:
             self.refresh_differential_base_images()
-
-    def _set_differential_mode(self, is_differential):
-        if is_differential:
-            if self.diff_checkbutton is not None:
-                self.diff_checkbutton.set_active(True)
-        elif self.diff_full_radiobutton is not None:
-            # A radio button cannot be de-activated directly: activate Full.
-            self.diff_full_radiobutton.set_active(True)
-        elif self.diff_checkbutton is not None:
-            self.diff_checkbutton.set_active(False)
+        # A rescan replaces every image object: rebuild the Step 2 recovery
+        # point panels from the new timeline (default = newest point again).
+        self.refresh_recovery_point_panels(preserve_selection=False)
 
     def _reset_differential_backup_selection(self):
         self.diff_selection = None
-        self.diff_custom_candidate = None
-        self.diff_custom_dir = None
-        self.diff_base_candidates = []
-        self._diff_last_parent_dir = None
-        self._set_differential_mode(False)
-        combobox = getattr(self, "diff_base_combobox", None)
-        if combobox is not None:
-            combobox.remove_all()
-        self._update_differential_widgets()
+        self.bset_scan = None
+        self.bset_entries_by_drive = collections.OrderedDict()
+        self.bset_choices = collections.OrderedDict()
+        self.bset_confirmed_choices = None
+        self.backup_destination_plan = None
+        self._bset_last_parent_dir = None
+        self._bset_user_choice_drives = set()
+        status = getattr(self, "bset_status_label", None)
+        if status is not None:
+            status.set_text("")
+            status.set_visible(False)
+        self._rebuild_backup_set_cards()
         self._update_diff_compression_warning()
 
     def _get_backup_drive_keys(self):
@@ -3223,100 +4492,485 @@ class Handler:
         return getattr(self, "backup_parent_dir", None) or ""
 
     @staticmethod
-    def _candidate_identity(candidate):
-        if not candidate:
-            return None
-        dirs = candidate.get("base_dirs_by_drive") or {}
-        if dirs:
-            return tuple(sorted(os.path.normpath(p) for p in dirs.values()))
-        base_dir = candidate.get("base_dir")
-        return (os.path.normpath(base_dir),) if base_dir else None
+    def _make_backup_set_choice(action, entry):
+        if action == "new_full" or entry is None:
+            return {"action": "new_full", "set_dir": None}
+        choice = {"action": action, "set_dir": entry.get("set_dir")}
+        if action == "existing_diff":
+            # Always the backup set's NEWEST Full point (root or snapshots/*-full).
+            choice["base_dir"] = entry.get("latest_full_dir")
+        return choice
 
-    def refresh_differential_base_images(self, preserve_selection=True):
-        """Re-discover base images (Ready and Needs-.rzbhash) in the destination folder.
+    def refresh_backup_set_cards(self, preserve_selection=True):
+        """Re-scan the destination folder and rebuild the per-drive cards.
 
-        Keeps the currently selected base folder selected when it is still
-        offered (e.g. after Build Base Index turned it from Needs -> Ready).
+        Within the same destination folder every drive keeps its current action
+        and folder when that folder is still offered (e.g. after Build Index
+        turned it from Needs .rzbhash into Ready). After switching to another
+        folder only the choices the user made explicitly are kept (when still
+        possible); every other drive gets the scan's default: Differential into
+        the newest matching folder, or New Folder when nothing matches.
         """
-        previous = None
-        if preserve_selection:
-            previous = self._candidate_identity(self._get_selected_differential_candidate())
         parent_dir = self._get_backup_parent_dir()
-        prev_parent_dir = getattr(self, "_diff_last_parent_dir", None)
-        parent_changed = (
-            prev_parent_dir is not None
-            and parent_dir
-            and os.path.normpath(parent_dir) != os.path.normpath(prev_parent_dir)
-        )
-        self._diff_last_parent_dir = parent_dir
+        prev_parent = getattr(self, "_bset_last_parent_dir", None)
+        same_parent = prev_parent is not None and os.path.normpath(
+            prev_parent or "."
+        ) == os.path.normpath(parent_dir or ".")
+        user_drives = getattr(self, "_bset_user_choice_drives", None) or set()
+        previous = dict(getattr(self, "bset_choices", None) or {}) if preserve_selection else {}
+        keys = self._get_backup_drive_keys()
         drive_state = getattr(getattr(self, "drive_query", None), "drive_state", None) or {}
+        parts_by_drive = getattr(self, "partitions_to_backup_by_drive", None) or None
         try:
-            candidates = discover_compatible_base_images(
-                parent_dir,
-                self._get_backup_drive_keys(),
-                drive_state,
-                include_needs_bhash=True,
+            scan = backup_set.discover_per_drive_backup_sets(
+                parent_dir, keys, drive_state, parts_by_drive
             )
         except Exception:
             traceback.print_exc()
-            candidates = []
-        custom_dir = getattr(self, "diff_custom_dir", None)
-        if custom_dir:
-            # Re-inspect the browsed folder: its .rzbhash state may have changed.
-            custom = self._build_custom_base_candidate(custom_dir)
-            self.diff_custom_candidate = custom
-            if custom is None:
-                self.diff_custom_dir = None
-        custom = getattr(self, "diff_custom_candidate", None)
-        if custom is not None:
-            custom_id = self._candidate_identity(custom)
-            candidates = [custom] + [
-                c for c in candidates if self._candidate_identity(c) != custom_id
-            ]
-        self.diff_base_candidates = candidates
-        combobox = getattr(self, "diff_base_combobox", None)
-        matched_previous = False
-        if combobox is not None:
-            combobox.remove_all()
-            for candidate in candidates:
-                combobox.append_text(candidate["label"])
-            if candidates:
-                index = 0
-                if previous is not None:
-                    for i, candidate in enumerate(candidates):
-                        if self._candidate_identity(candidate) == previous:
-                            index = i
-                            matched_previous = True
-                            break
-                combobox.set_active(index)
-        if (
-            parent_changed
-            and previous is not None
-            and not matched_previous
-            and custom is None
-            and self.diff_checkbutton is not None
-            and self.diff_checkbutton.get_active()
-        ):
-            # User moved to a different folder where the prior base doesn't exist:
-            # avoid silently switching to an unrelated base.
-            self._set_differential_mode(False)
-        self._update_differential_widgets()
+            scan = {"drives": {}, "other_backups_count": 0, "legacy_flat_diff_count": 0}
+        self.bset_scan = scan
+        self._bset_last_parent_dir = parent_dir
+        drives = scan.get("drives") or {}
+        entries_by_drive = collections.OrderedDict()
+        choices = collections.OrderedDict()
+        for dk in keys:
+            dinfo = drives.get(dk) or {}
+            entries = list(dinfo.get("backup_sets") or [])
+            entries_by_drive[dk] = entries
+            choice = None
+            prev = previous.get(dk) if (same_parent or dk in user_drives) else None
+            if prev:
+                if prev.get("action") == "new_full":
+                    choice = self._make_backup_set_choice("new_full", None)
+                else:
+                    entry = find_backup_set_entry(entries, prev.get("set_dir"))
+                    if entry is not None and not (
+                        prev.get("action") == "existing_diff"
+                        and backup_set_diff_disabled_reason(entry)
+                    ):
+                        choice = self._make_backup_set_choice(prev.get("action"), entry)
+            if choice is None:
+                default = dinfo.get("default_choice") or {}
+                entry = find_backup_set_entry(entries, default.get("set_dir"))
+                if default.get("action") in ("existing_diff", "existing_full") and entry:
+                    choice = self._make_backup_set_choice(default["action"], entry)
+                else:
+                    choice = self._make_backup_set_choice("new_full", None)
+            choices[dk] = choice
+        self.bset_entries_by_drive = entries_by_drive
+        self.bset_choices = choices
+        self._rebuild_backup_set_cards()
 
-    def _get_selected_differential_candidate(self):
-        candidates = getattr(self, "diff_base_candidates", None) or []
-        combobox = getattr(self, "diff_base_combobox", None)
-        index = combobox.get_active() if combobox is not None else -1
-        if index is None or index < 0 or index >= len(candidates):
-            return None
-        return candidates[index]
+    def refresh_differential_base_images(self, preserve_selection=True):
+        """Backwards-compatible name used by the folder scan callback."""
+        self.refresh_backup_set_cards(preserve_selection=preserve_selection)
+
+    def _rebuild_backup_set_cards(self):
+        box = getattr(self, "bset_cards_box", None)
+        self.bset_cards = collections.OrderedDict()
+        if box is None:
+            self._update_backup_set_widgets()
+            return
+        # Guard first: destroying the old radios must never write bset_choices.
+        self._bset_rebuilding = True
+        try:
+            for child in list(box.get_children()):
+                box.remove(child)
+                child.destroy()
+            keys = self._get_backup_drive_keys()
+            for index, dk in enumerate(keys, start=1):
+                card = self._build_backup_set_card(index, dk)
+                box.pack_start(card["frame"], False, False, 0)
+                self.bset_cards[dk] = card
+            if not keys:
+                placeholder = Gtk.Label(
+                    label=_("Select the source drive(s) to back up on Step 1 first.")
+                )
+                placeholder.set_xalign(0.0)
+                box.pack_start(placeholder, False, False, 0)
+            box.show_all()
+        finally:
+            self._bset_rebuilding = False
+        self._update_backup_set_widgets()
+
+    def _build_backup_set_card(self, index, dk):
+        """One Gtk.Frame per source drive with its own radio group."""
+        esc = GObject.markup_escape_text
+        entries = (self.bset_entries_by_drive or {}).get(dk) or []
+        choice = (self.bset_choices or {}).get(dk) or {"action": "new_full", "set_dir": None}
+        meta = (getattr(self, "selected_drives_meta", None) or {}).get(dk) or {}
+        parts = (getattr(self, "partitions_to_backup_by_drive", None) or {}).get(dk) or {}
+        title_bits = [_("Drive {index}: {drive}").format(index=index, drive=dk)]
+        for key in ("model", "capacity"):
+            if meta.get(key):
+                title_bits.append(str(meta[key]))
+        title_bits.append(_("{count} partition(s) selected").format(count=len(parts)))
+
+        frame = Gtk.Frame()
+        title = Gtk.Label()
+        title.set_markup("<b>" + esc(" · ".join(title_bits)) + "</b>")
+        title.set_ellipsize(Pango.EllipsizeMode.END)
+        frame.set_label_widget(title)
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        vbox.set_border_width(6)
+
+        radios = collections.OrderedDict()
+        build_buttons = collections.OrderedDict()
+        tag_labels = collections.OrderedDict()
+        timeline_labels = collections.OrderedDict()
+        diff_disabled = set()
+
+        new_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        radio_new = Gtk.RadioButton.new_with_label_from_widget(
+            None, _("New Folder (Full Backup)")
+        )
+        radio_new.set_tooltip_text(
+            _("Create a new backup-set folder with a full backup of this drive.")
+        )
+        new_hint = Gtk.Label()
+        new_hint.set_markup(
+            "<small>"
+            + esc(
+                _(
+                    "creates a new backup-set folder (full backup with seekable .rzidx + block-hash .rzbhash)"
+                )
+            )
+            + "</small>"
+        )
+        new_hint.set_xalign(0.0)
+        new_hint.set_ellipsize(Pango.EllipsizeMode.END)
+        new_row.pack_start(radio_new, False, False, 0)
+        new_row.pack_start(new_hint, True, True, 0)
+        vbox.pack_start(new_row, False, False, 0)
+        radios[("new_full", None)] = radio_new
+        radio_new.connect("toggled", self._on_backup_set_radio_toggled, dk, "new_full", None)
+
+        if not entries:
+            empty = Gtk.Label()
+            empty.set_markup(
+                "<i>"
+                + esc(
+                    _(
+                        "No existing backup-set folder of this drive was found in the destination folder."
+                    )
+                )
+                + "</i>"
+            )
+            empty.set_xalign(0.0)
+            empty.set_line_wrap(True)
+            empty.set_margin_start(24)
+            vbox.pack_start(empty, False, False, 0)
+
+        latest_marked = False
+        for entry in entries:
+            set_dir = entry.get("set_dir")
+            is_latest = not latest_marked and not entry.get("drifted")
+            latest_marked = latest_marked or is_latest
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            row.set_margin_top(4)
+            name_label = Gtk.Label()
+            name_label.set_markup("<b>" + esc(entry.get("set_name") or "?") + "</b>")
+            name_label.set_xalign(0.0)
+            name_label.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            name_label.set_margin_start(6)
+            name_label.set_tooltip_text(set_dir or "")
+            tag_label = Gtk.Label(label=backup_set_status_tag(entry, is_latest=is_latest))
+            tag_label.set_xalign(0.0)
+            tag_label.set_ellipsize(Pango.EllipsizeMode.END)
+            radio_diff = Gtk.RadioButton.new_with_label_from_widget(
+                radio_new, _("Differential")
+            )
+            radio_diff.set_tooltip_text(
+                _("Add a differential point to snapshots/ (base: {base}).").format(
+                    base=backup_set_base_label(entry)
+                )
+            )
+            diff_reason = backup_set_diff_disabled_reason(entry)
+            if diff_reason:
+                radio_diff.set_tooltip_text(
+                    _("Differential is not possible: {reason}. Choose Full or New Folder.").format(
+                        reason=diff_reason
+                    )
+                )
+            radio_full = Gtk.RadioButton.new_with_label_from_widget(radio_new, _("Full"))
+            radio_full.set_tooltip_text(
+                _("Add a new full point to snapshots/ of this folder (timeline is kept).")
+            )
+            button = Gtk.Button(label=_("Build Index (.rzbhash)..."))
+            button.set_tooltip_text(
+                _(
+                    "Read {base} (read-only) and create its missing Info-bhash-<partition>.rzbhash index files."
+                ).format(base=backup_set_base_label(entry))
+            )
+            button.set_no_show_all(True)
+            # [name] [status tag ......] [Build Index] (o) Differential (o) Full
+            row.pack_start(name_label, False, True, 0)
+            row.pack_start(tag_label, True, True, 0)
+            row.pack_start(button, False, False, 0)
+            row.pack_start(radio_diff, False, False, 0)
+            row.pack_start(radio_full, False, False, 0)
+            button.connect("clicked", self._on_build_set_index_clicked, dk, set_dir)
+            vbox.pack_start(row, False, False, 0)
+
+            timeline = Gtk.Label()
+            timeline.set_markup("<small>" + esc(backup_set_timeline_text(entry)) + "</small>")
+            timeline.set_xalign(0.0)
+            timeline.set_ellipsize(Pango.EllipsizeMode.END)
+            timeline.set_margin_start(28)
+            timeline.set_tooltip_text(backup_set_timeline_text(entry, max_points=1000))
+            vbox.pack_start(timeline, False, False, 0)
+
+            radios[("existing_diff", set_dir)] = radio_diff
+            radios[("existing_full", set_dir)] = radio_full
+            if diff_reason:
+                diff_disabled.add(set_dir)
+            build_buttons[set_dir] = button
+            tag_labels[set_dir] = tag_label
+            timeline_labels[set_dir] = timeline
+            radio_diff.connect(
+                "toggled", self._on_backup_set_radio_toggled, dk, "existing_diff", set_dir
+            )
+            radio_full.connect(
+                "toggled", self._on_backup_set_radio_toggled, dk, "existing_full", set_dir
+            )
+
+        plan_label = Gtk.Label()
+        plan_label.set_xalign(0.0)
+        plan_label.set_line_wrap(True)
+        plan_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        plan_label.set_margin_top(6)
+        vbox.pack_start(plan_label, False, False, 0)
+        frame.add(vbox)
+
+        selected = radios.get((choice.get("action"), choice.get("set_dir")))
+        if selected is None:
+            selected = radio_new
+        selected.set_active(True)
+        return {
+            "frame": frame,
+            "title": title,
+            "radios": radios,
+            "build_buttons": build_buttons,
+            "tag_labels": tag_labels,
+            "timeline_labels": timeline_labels,
+            "plan_label": plan_label,
+            # set_dirs whose Differential radio can never be used (not indexable)
+            "diff_disabled": diff_disabled,
+        }
+
+    def _on_backup_set_radio_toggled(self, radio, dk, action, set_dir):
+        if getattr(self, "_bset_rebuilding", False) or not radio.get_active():
+            return
+        if action == "new_full":
+            choice = self._make_backup_set_choice("new_full", None)
+        else:
+            entry = find_backup_set_entry((self.bset_entries_by_drive or {}).get(dk), set_dir)
+            if entry is None:
+                return
+            choice = self._make_backup_set_choice(action, entry)
+        self.bset_choices[dk] = choice
+        self._bset_user_choice_drives.add(dk)
+        self._update_backup_set_widgets()
+
+    def _backup_set_plan_markup(self, dk):
+        """Single-drive execution plan shown at the bottom of each card."""
+        esc = GObject.markup_escape_text
+        choice = (self.bset_choices or {}).get(dk) or {"action": "new_full"}
+        action = choice.get("action", "new_full")
+        parts = (getattr(self, "partitions_to_backup_by_drive", None) or {}).get(dk) or {}
+        count = len(parts)
+        prefix = "<b>" + esc(_("Plan:")) + "</b> "
+        if (getattr(self, "bset_scan", None) or {}).get("destination_problem"):
+            return prefix + "<b>" + esc(
+                _("nothing can be saved in this destination folder (see the message above).")
+            ) + "</b>"
+        if action == "new_full":
+            return prefix + esc(
+                _(
+                    "new folder in {parent} (named on Step 5) · {count} partition(s) FULL with .rzidx + .rzbhash"
+                ).format(parent=self._get_backup_parent_dir() or "?", count=count)
+            )
+        entry = find_backup_set_entry((self.bset_entries_by_drive or {}).get(dk), choice.get("set_dir"))
+        set_name = (entry or {}).get("set_name") or "?"
+        if action == "existing_full":
+            return prefix + esc(
+                _(
+                    "{name}/snapshots/<Step 5 name>-full · {count} partition(s) FULL (new restore point; existing timeline kept)"
+                ).format(name=set_name, count=count)
+            )
+        if entry is not None and entry.get("drifted"):
+            return prefix + "<b>" + esc(
+                _(
+                    "Differential is not possible: device name changed ({old} -> {new}). Choose Full or New Folder."
+                ).format(
+                    old=entry.get("base_drive_name") or "?",
+                    new=re.sub(r"^/dev/", "", str(dk)),
+                )
+            ) + "</b>"
+        if entry is not None and entry.get("has_complete_full") is False:
+            return prefix + "<b>" + esc(
+                _(
+                    "Differential is not possible: {reason}. Choose Full or New Folder."
+                ).format(reason=entry.get("not_ready_reason") or "?")
+            ) + "</b>"
+        if entry is not None and entry.get("not_indexable_reason"):
+            return prefix + "<b>" + esc(
+                _(
+                    "Differential is not possible: {reason}. Choose Full or New Folder."
+                ).format(reason=entry.get("not_indexable_reason"))
+            ) + "</b>"
+        try:
+            preview = build_differential_partition_preview(
+                [dk], {dk: parts}, (entry or {}).get("preview_candidate")
+            )
+        except Exception:
+            traceback.print_exc()
+            preview = None
+        bits = [
+            _("{name}/snapshots/<Step 5 name>-diff").format(name=set_name),
+            _("Base: {base}").format(base=backup_set_base_label(entry)),
+        ]
+        if preview is not None:
+            bits.append(_("{n} DIFF").format(n=preview["diff_count"]))
+            bits.append(_("{n} FULL").format(n=preview["full_count"]))
+            if preview["pending_bhash_count"]:
+                bits.append(
+                    _("{n} waiting for .rzbhash").format(n=preview["pending_bhash_count"])
+                )
+            new_parts = [
+                p["short_part"]
+                for d in preview["drives"]
+                for p in d["partitions"]
+                if p["reason"].startswith("not in base")
+            ]
+            if new_parts:
+                bits.append(
+                    _("new partition(s) saved as full: {parts}").format(
+                        parts=", ".join(new_parts)
+                    )
+                )
+        text = prefix + esc(" · ".join(bits))
+        if entry is not None and not entry.get("has_any_bhash"):
+            text += "\n<b>" + esc(
+                _(
+                    "The base has no .rzbhash index yet: click 'Build Index (.rzbhash)...' or choose Full / New Folder."
+                )
+            ) + "</b>"
+        elif entry is not None and entry.get("needs_bhash"):
+            text += "\n" + esc(
+                _(
+                    "{count} partition(s) of the base are not indexed yet ({size} to read): click 'Build Index (.rzbhash)...', otherwise they are saved as full."
+                ).format(
+                    count=entry.get("missing_bhash_count", 0),
+                    size=self._format_bytes(entry.get("missing_bhash_bytes", 0)),
+                )
+            )
+        return text
+
+    def _update_backup_set_widgets(self):
+        esc = GObject.markup_escape_text
+        building = bool(getattr(self, "diff_bhash_build_in_progress", False))
+        needs_drives = []
+        for dk, card in (getattr(self, "bset_cards", None) or {}).items():
+            entries = (self.bset_entries_by_drive or {}).get(dk) or []
+            for set_dir, button in card["build_buttons"].items():
+                entry = find_backup_set_entry(entries, set_dir)
+                show = bool(entry and entry.get("missing_images") and not entry.get("drifted"))
+                button.set_visible(show)
+                button.set_sensitive(show and not building)
+            for (action, set_dir), radio in card["radios"].items():
+                disabled = action == "existing_diff" and set_dir in card.get("diff_disabled", ())
+                radio.set_sensitive(not building and not disabled)
+            card["plan_label"].set_markup(self._backup_set_plan_markup(dk))
+            choice = (self.bset_choices or {}).get(dk) or {}
+            if choice.get("action") == "existing_diff":
+                entry = find_backup_set_entry(entries, choice.get("set_dir"))
+                if entry and entry.get("missing_images") and not entry.get("drifted"):
+                    needs_drives.append(dk)
+        batch_box = getattr(self, "bset_batch_box", None)
+        if batch_box is not None:
+            batch_box.set_visible(bool(needs_drives))
+            if self.bset_batch_label is not None:
+                self.bset_batch_label.set_markup(
+                    "<b>"
+                    + esc(
+                        _(
+                            "{count} drive(s) use a differential base with missing .rzbhash index files: {drives}"
+                        ).format(count=len(needs_drives), drives=", ".join(needs_drives))
+                    )
+                    + "</b>"
+                )
+            if self.bset_batch_button is not None:
+                self.bset_batch_button.set_sensitive(bool(needs_drives) and not building)
+        problem_label = getattr(self, "bset_dest_problem_label", None)
+        if problem_label is not None:
+            problem = (getattr(self, "bset_scan", None) or {}).get("destination_problem")
+            if problem:
+                problem_label.set_markup("<b>" + esc(problem.get("message") or "") + "</b>")
+            problem_label.set_visible(bool(problem))
+        footer = getattr(self, "bset_footer_label", None)
+        if footer is not None:
+            scan = getattr(self, "bset_scan", None) or {}
+            text = _(
+                "Default: Differential into the newest matching backup-set folder of each drive (New Folder when none matches). Folders are matched to each drive by partition UUID (blkid.list), drive name and model/size."
+            )
+            other = int(scan.get("other_backups_count") or 0)
+            if other:
+                text += " " + _(
+                    "Automatically filtered out {count} backup folder(s) of other computers / other drives."
+                ).format(count=other)
+            legacy = int(scan.get("legacy_flat_diff_count") or 0)
+            if legacy:
+                text += " " + _(
+                    "{count} older flat differential folder(s) (v2.0-v2.2) remain restorable from Restore / Verify."
+                ).format(count=legacy)
+            footer.set_markup("<small>" + esc(text) + "</small>")
+
+    def get_backup_set_choices(self):
+        """Return (OrderedDict[drive_key -> choice], None) or (None, error_message)."""
+        keys = self._get_backup_drive_keys()
+        current = getattr(self, "bset_choices", None) or {}
+        choices = collections.OrderedDict()
+        for dk in keys:
+            choices[dk] = dict(current.get(dk) or {"action": "new_full", "set_dir": None})
+        error = validate_backup_set_choices(
+            keys,
+            choices,
+            getattr(self, "bset_entries_by_drive", None) or {},
+            destination_problem=(getattr(self, "bset_scan", None) or {}).get("destination_problem"),
+        )
+        if error is not None:
+            return None, error
+        return choices, None
+
+    def get_differential_backup_selection(self):
+        """Return (diff_selection_or_None, error_message_or_None) for the Step 4 cards.
+
+        None when no drive uses Differential; otherwise a candidate-style dict
+        whose `base_dirs_by_drive` only contains the Differential drives.
+        """
+        choices, error = self.get_backup_set_choices()
+        if error is not None:
+            return None, error
+        try:
+            return (
+                build_backup_set_diff_selection(
+                    self._get_backup_drive_keys(), choices, self.bset_entries_by_drive
+                ),
+                None,
+            )
+        except BackupSetSelectionError as exc:
+            return None, str(exc)
 
     def get_differential_partition_preview(self, candidate=None):
-        """build_differential_partition_preview() for the current Step 2 selection."""
+        """build_differential_partition_preview() for the drives that have a base."""
         if candidate is None:
-            candidate = self._get_selected_differential_candidate()
+            candidate = getattr(self, "diff_selection", None)
+        base_drives = list(((candidate or {}).get("base_dirs_by_drive") or {}).keys())
+        parts_by_drive = getattr(self, "partitions_to_backup_by_drive", None) or {}
         return build_differential_partition_preview(
-            self._get_backup_drive_keys(),
-            getattr(self, "partitions_to_backup_by_drive", None) or {},
+            base_drives,
+            {dk: parts_by_drive.get(dk) or {} for dk in base_drives},
             candidate,
         )
 
@@ -3326,144 +4980,6 @@ class Handler:
             return Utility.human_readable_filesize(int(num_bytes))
         except Exception:
             return str(num_bytes) + " B"
-
-    def _update_differential_widgets(self):
-        checkbutton = getattr(self, "diff_checkbutton", None)
-        if checkbutton is None:
-            return
-        is_active = checkbutton.get_active()
-        building = bool(getattr(self, "diff_bhash_build_in_progress", False))
-        candidates = getattr(self, "diff_base_candidates", None) or []
-        candidate = self._get_selected_differential_candidate() if is_active else None
-        base_hbox = getattr(self, "diff_base_hbox", None)
-        if base_hbox is not None and hasattr(base_hbox, "set_visible"):
-            base_hbox.set_visible(is_active)
-        if self.diff_base_combobox is not None:
-            self.diff_base_combobox.set_sensitive(
-                is_active and len(candidates) > 0 and not building
-            )
-        if self.diff_browse_button is not None:
-            self.diff_browse_button.set_sensitive(is_active and not building)
-        build_button = getattr(self, "diff_build_bhash_button", None)
-        if build_button is not None:
-            show_build = bool(is_active and candidate and candidate.get("needs_bhash"))
-            build_button.set_visible(show_build)
-            build_button.set_sensitive(show_build and not building)
-        scrolled = getattr(self, "diff_preview_scrolled", None)
-        if scrolled is not None:
-            scrolled.set_visible(is_active)
-        # In Full mode the existing-images table expands spaciously; in
-        # Differential mode it collapses so the active base selector +
-        # per-partition preview expand into that space cleanly.
-        for name in ("backup_step4_text2", "backup_step4_when_ready_label"):
-            w = self._get_builder_object(name)
-            if w is not None and hasattr(w, "set_visible"):
-                w.set_visible(not is_active)
-        tree_scrolled = getattr(self, "_diff_step4_images_scrolled", None)
-        if tree_scrolled is not None and hasattr(tree_scrolled, "set_visible"):
-            tree_scrolled.set_visible(not is_active)
-        diff_frame = getattr(self, "diff_frame", None)
-        container = self._get_builder_object("backup_step4_contentvbox")
-        if (
-            diff_frame is not None
-            and container is not None
-            and hasattr(container, "child_set_property")
-        ):
-            try:
-                container.child_set_property(diff_frame, "expand", bool(is_active))
-            except Exception:
-                pass
-        preview = None
-        if is_active:
-            try:
-                preview = self.get_differential_partition_preview(candidate)
-            except Exception:
-                traceback.print_exc()
-                preview = None
-            preview_label = getattr(self, "diff_preview_label", None)
-            if preview_label is not None:
-                preview_label.set_markup(
-                    "<tt>"
-                    + GObject.markup_escape_text(
-                        preview["summary_text"] if preview else ""
-                    )
-                    + "</tt>"
-                )
-        if self.diff_status_label is None:
-            return
-        if not is_active:
-            usable_count = sum(1 for c in candidates if not c.get("all_drifted"))
-            if usable_count > 0:
-                text = _(
-                    "Full backup (.rzidx + .rzbhash). {count} compatible backup(s) found in this folder — choose Differential Backup to use or index one."
-                ).format(count=usable_count)
-            else:
-                text = _(
-                    "Full backup: seekable index + 1 MiB block-hash (.rzbhash), usable as a future differential base."
-                )
-        elif not candidates:
-            text = _(
-                "No compatible full backup for the selected drive(s) was found in {folder}. Choose Full Backup, or use 'Other folder...' if the base is in another directory."
-            ).format(folder=self._get_backup_parent_dir())
-        elif candidate is None:
-            text = _("Select the full backup to use as the differential base.")
-        else:
-            notes = []
-            if candidate.get("all_drifted"):
-                drifted_map = ", ".join(
-                    "{old} -> {new}".format(old=old or "?", new=dk)
-                    for dk, old in (candidate.get("drifted_drives") or {}).items()
-                )
-                notes.append(
-                    _(
-                        "Cannot use for differential backup: drive device name changed ({mapping}). Choose Full Backup, or reboot if your drives enumerated in a different order."
-                    ).format(mapping=drifted_map)
-                )
-            elif not candidate.get("has_any_bhash", True):
-                notes.append(
-                    _(
-                        "This backup has no .rzbhash index yet: click 'Build Base Index (.rzbhash)...' (read-only on the original backup), or choose Full Backup."
-                    )
-                )
-            elif candidate.get("needs_bhash"):
-                notes.append(
-                    _(
-                        "{count} partition(s) of this base have no .rzbhash index yet ({size} to read). Click 'Build Base Index (.rzbhash)...' to index them, otherwise they are saved as full."
-                    ).format(
-                        count=candidate.get("missing_bhash_count", 0),
-                        size=self._format_bytes(candidate.get("missing_bhash_bytes", 0)),
-                    )
-                )
-            elif preview is not None:
-                notes.append(
-                    _("Ready: {diff} partition(s) differential, {full} full.").format(
-                        diff=preview["diff_count"], full=preview["full_count"]
-                    )
-                )
-            if candidate.get("missing_drives"):
-                notes.append(
-                    _(
-                        "No base image for: {drives} (these drives get a full backup)."
-                    ).format(drives=", ".join(candidate["missing_drives"]))
-                )
-            if candidate.get("device_name_drifted") and not candidate.get("all_drifted"):
-                notes.append(
-                    _(
-                        "Drive name changed since this base was saved for some drive(s); affected drives will be saved as full."
-                    )
-                )
-            text = " ".join(notes) or _(
-                "Partitions that are incompatible with the base (resized, other filesystem, partclone.dd) are saved as full images automatically."
-            )
-        self.diff_status_label.set_text(text)
-
-    def _on_differential_toggled(self, toggle_button):
-        if toggle_button.get_active() and not (getattr(self, "diff_base_candidates", None) or []):
-            self.refresh_differential_base_images()
-        self._update_differential_widgets()
-
-    def _on_differential_base_changed(self, combobox):
-        self._update_differential_widgets()
 
     # ------------------------------------------------------------------
     # Live "Build Base Index (.rzbhash)..." (background thread)
@@ -3484,13 +5000,46 @@ class Handler:
                     work.append((dk, base_dir, img))
         return work
 
+    def _backup_set_missing_work(self, targets):
+        """[(drive_key, backup_set_entry), ...] -> collect_missing_bhash_work() list."""
+        merged = {"missing_bhash_by_drive": collections.OrderedDict()}
+        for dk, entry in targets:
+            if not entry or entry.get("drifted") or not entry.get("missing_images"):
+                continue
+            merged["missing_bhash_by_drive"].setdefault(dk, []).append(
+                (entry.get("latest_full_dir"), list(entry["missing_images"]))
+            )
+        return self.collect_missing_bhash_work(merged)
+
+    def _on_build_set_index_clicked(self, button, dk, set_dir):
+        """Inline per-folder button: index that folder's newest Full point."""
+        entry = find_backup_set_entry((self.bset_entries_by_drive or {}).get(dk), set_dir)
+        self._confirm_and_start_bhash_build(self._backup_set_missing_work([(dk, entry)]))
+
+    def _on_build_all_missing_indexes_clicked(self, button):
+        """Batch button: index every differential base chosen on the cards."""
+        targets = []
+        for dk, choice in (self.bset_choices or {}).items():
+            if (choice or {}).get("action") == "existing_diff":
+                targets.append(
+                    (
+                        dk,
+                        find_backup_set_entry(
+                            (self.bset_entries_by_drive or {}).get(dk), choice.get("set_dir")
+                        ),
+                    )
+                )
+        self._confirm_and_start_bhash_build(self._backup_set_missing_work(targets))
+
     def _on_build_base_index_clicked(self, button):
+        """Backwards-compatible name: same as the batch button."""
+        self._on_build_all_missing_indexes_clicked(button)
+
+    def _confirm_and_start_bhash_build(self, work):
         if getattr(self, "diff_bhash_build_in_progress", False):
             return
-        candidate = self._get_selected_differential_candidate()
-        work = self.collect_missing_bhash_work(candidate)
         if not work:
-            self._update_differential_widgets()
+            self._update_backup_set_widgets()
             return
         base_dirs = []
         for _dk, base_dir, _img in work:
@@ -3501,7 +5050,7 @@ class Handler:
             ErrorMessageModalPopup(
                 self.builder,
                 _(
-                    "Cannot create the .rzbhash index: the base backup folder is read-only (or not writable):\n\n{folders}\n\nNothing was changed. Choose Full Backup, or a base backup on a writable drive."
+                    "Cannot create the .rzbhash index: the base backup folder is read-only (or not writable):\n\n{folders}\n\nNothing was changed. Choose Full or New Folder (Full Backup), or a base backup on a writable drive."
                 ).format(folders="\n".join(read_only)),
             )
             return
@@ -3547,8 +5096,10 @@ class Handler:
             "skipped": [],
             "errors": [],
             "cancelled": False,
-            "selection_id": self._candidate_identity(
-                self._get_selected_differential_candidate()
+            # Every card's choice, restored after the re-scan (Needs -> Ready).
+            "choices": collections.OrderedDict(
+                (dk, dict(choice))
+                for dk, choice in (getattr(self, "bset_choices", None) or {}).items()
             ),
         }
         dialog = Gtk.Dialog(
@@ -3595,7 +5146,7 @@ class Handler:
         dialog.show_all()
         self._diff_bhash_build_state = state
         self.diff_bhash_build_in_progress = True
-        self._update_differential_widgets()
+        self._update_backup_set_widgets()
         thread = threading.Thread(
             target=self._bhash_build_worker, args=(state,), name="rzbhash-build"
         )
@@ -3683,22 +5234,19 @@ class Handler:
         return False
 
     def _on_bhash_build_finished(self, state):
-        """GTK main thread: close the dialog, refresh candidates + preview."""
+        """GTK main thread: close the dialog, re-scan, keep every card's choice."""
         state["finished"] = True
         self.diff_bhash_build_in_progress = False
         dialog = state.get("dialog")
         if dialog is not None:
             dialog.destroy()
-        # Re-select the same base (now [Ready]) and refresh the preview.
-        self.refresh_differential_base_images(preserve_selection=True)
-        selection_id = state.get("selection_id")
-        combobox = getattr(self, "diff_base_combobox", None)
-        if selection_id is not None and combobox is not None:
-            for i, candidate in enumerate(self.diff_base_candidates or []):
-                if self._candidate_identity(candidate) == selection_id:
-                    combobox.set_active(i)
-                    break
-        self._update_differential_widgets()
+        saved = state.get("choices")
+        if saved:
+            self.bset_choices = collections.OrderedDict(
+                (dk, dict(choice)) for dk, choice in saved.items()
+            )
+        # Same destination folder: the choices are kept and the cards now show Ready.
+        self.refresh_backup_set_cards(preserve_selection=True)
         summary = _("Built {built} .rzbhash index file(s).").format(built=len(state["built"]))
         if state["skipped"]:
             summary += " " + _("Skipped (not Partclone v0002): {parts}.").format(
@@ -3715,221 +5263,164 @@ class Handler:
                 + "\n"
                 + "\n".join(state["errors"]),
             )
-        elif self.diff_status_label is not None:
-            self.diff_status_label.set_text(
-                summary + " " + self.diff_status_label.get_text()
-            )
+        status = getattr(self, "bset_status_label", None)
+        if status is not None:
+            status.set_text(summary)
+            status.set_visible(True)
         return False
 
-    def _build_custom_base_candidate(self, chosen_dir):
-        """Candidate dict for a user-chosen base folder, or None if it is unusable."""
-        if not chosen_dir or not os.path.isdir(chosen_dir):
-            return None
-        drive_keys = self._get_backup_drive_keys()
-        drive_state = getattr(getattr(self, "drive_query", None), "drive_state", None) or {}
-        parent_dir = os.path.dirname(os.path.normpath(chosen_dir))
+    # ------------------------------------------------------------------
+    # SeekZilla v2.3: Backup Step 5 naming + live destination preview
+    # ------------------------------------------------------------------
+
+    def _get_step5_choices(self):
+        keys = self._get_backup_drive_keys()
+        source = getattr(self, "bset_confirmed_choices", None) or getattr(
+            self, "bset_choices", None
+        ) or {}
+        return keys, collections.OrderedDict(
+            (dk, dict(source.get(dk) or {"action": "new_full", "set_dir": None}))
+            for dk in keys
+        )
+
+    def get_backup_step5_default_name(self, timestamp_str=None):
+        if timestamp_str is None:
+            timestamp_str = datetime.today().strftime("%Y-%m-%d-%H%M")
+        _keys, choices = self._get_step5_choices()
+        return backup_set.default_step5_name(choices, timestamp_str)
+
+    def get_backup_destination_plan(self, folder_name=None):
+        """backup_set.plan_backup_destinations() for the Step 4 choices: (plan, error)."""
+        if folder_name is None:
+            entry = self._get_builder_object("backup_name")
+            folder_name = entry.get_text() if entry is not None else ""
+        keys, choices = self._get_step5_choices()
         try:
-            discovered = discover_compatible_base_images(
-                parent_dir, drive_keys, drive_state, include_needs_bhash=True
+            return backup_set.plan_backup_destinations(
+                self._get_backup_parent_dir(), folder_name, keys, choices
             )
-        except Exception:
+        except Exception as exc:
             traceback.print_exc()
-            discovered = []
-        norm_chosen = os.path.normpath(chosen_dir)
-        for candidate in discovered:
-            if norm_chosen in [os.path.normpath(p) for p in candidate["base_dirs_by_drive"].values()]:
-                found = dict(candidate)
-                found["label"] = candidate["label"] + " " + _("(selected)")
-                return found
-        try:
-            entries = os.listdir(chosen_dir)
-        except OSError:
-            return None
-        if block_hash.is_differential_backup_dir_entries(entries):
-            return None  # differential (or partial differential) backups are never a base
-        status = block_hash.inspect_base_dir_bhash_status(chosen_dir)
-        has_bhash_file = any(
-            e.startswith("Info-bhash-") and e.endswith(".rzbhash") for e in entries
-        )
-        if not status["ptcl_parts"] and not has_bhash_file:
-            return None
-        has_any_bhash = bool(status["bhash_parts"]) if status["ptcl_parts"] else has_bhash_file
-        needs = bool(status["missing_images"])
-        name = os.path.basename(norm_chosen)
-        state_text = _("Ready") if (has_any_bhash and not needs) else _("Needs .rzbhash index")
-        # Not matched to a drive by name/disk file: offer it to every drive;
-        # partitions without a matching .rzbhash fall back to full backups.
-        # Record missing images for every selected drive so per-drive previews
-        # reflect invalid/missing .rzbhash accurately (collect_missing_bhash_work
-        # deduplicates by (base_dir, short_part)).
-        missing_by_drive = {}
-        if needs and drive_keys:
-            for dk in drive_keys:
-                missing_by_drive[dk] = [(chosen_dir, list(status["missing_images"]))]
-        return {
-            "label": "{name}  [{state}] {selected}".format(
-                name=name, state=state_text, selected=_("(selected)")
-            ),
-            "name": name,
-            "base_dir": chosen_dir,
-            "base_dirs_by_drive": {dk: chosen_dir for dk in drive_keys},
-            "missing_drives": [],
-            "matched_partitions": {},
-            "is_multi_drive": len(drive_keys) > 1,
-            "mtime": 0.0,
-            "has_any_bhash": has_any_bhash,
-            "needs_bhash": needs,
-            "fully_indexed": not needs,
-            "ready": has_any_bhash and not needs,
-            "missing_bhash_by_drive": missing_by_drive,
-            "missing_bhash_count": len(status["missing_images"]),
-            "missing_bhash_bytes": int(status["total_missing_compressed_bytes"]),
-            "device_name_drifted": False,
-            "all_drifted": False,
-            "drifted_drives": {},
-            "base_parts_by_drive": {
-                dk: sorted(set(status["ptcl_parts"]) | set(status["bhash_parts"]))
-                for dk in drive_keys
-            },
-        }
+            return None, str(exc)
 
-    def _on_differential_browse_clicked(self, button):
-        dialog = Gtk.FileChooserDialog(
-            title=_("Select the full base image folder"),
-            parent=self.builder.get_object("main_window"),
-            action=Gtk.FileChooserAction.SELECT_FOLDER,
-        )
-        dialog.add_buttons(
-            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK
-        )
-        start_dir = self._get_backup_parent_dir()
-        if start_dir and os.path.isdir(start_dir):
-            dialog.set_current_folder(start_dir)
-        chosen_dir = None
-        try:
-            if dialog.run() == Gtk.ResponseType.OK:
-                chosen_dir = dialog.get_filename()
-        finally:
-            dialog.destroy()
-        if not chosen_dir:
+    def _update_backup_step5_preview(self):
+        label = getattr(self, "backup_step5_preview_label", None)
+        if label is None:
             return
-        candidate = self._build_custom_base_candidate(chosen_dir)
-        if candidate is None:
-            ErrorMessageModalPopup(
-                self.builder,
-                _(
-                    "The selected folder cannot be used as a differential base: {folder}\n\nA base must be a full Rescuezilla / Clonezilla / SeekZilla backup containing Partclone images (.gz, .zst or .uncomp split files) and must not be a differential backup itself."
-                ).format(folder=chosen_dir),
-            )
-            return
-        self.diff_custom_dir = chosen_dir
-        self.diff_custom_candidate = candidate
-        self._set_differential_mode(True)
-        self.refresh_differential_base_images(preserve_selection=False)
-        if self.diff_base_combobox is not None and self.diff_base_candidates:
-            self.diff_base_combobox.set_active(0)
-        self._update_differential_widgets()
+        esc = GObject.markup_escape_text
+        plan, error = self.get_backup_destination_plan()
+        lines = [
+            "<b>"
+            + esc(_("Destination preview"))
+            + "</b> "
+            + esc(_("(updates as you type):"))
+        ]
+        if error is not None:
+            lines.append("<b>" + esc(error) + "</b>")
+        else:
+            tags = {
+                "new_full": _("New Folder"),
+                "existing_full": _("Full"),
+                "existing_diff": _("Diff"),
+            }
+            conflicts = {os.path.normpath(p) for p in plan["existing_conflicts"]}
+            for dk, dest in plan["dest_dirs_by_drive"].items():
+                line = "{dk} [{tag}] → {dest}".format(
+                    dk=dk, tag=tags.get(plan["modes_by_drive"].get(dk), "?"), dest=dest
+                )
+                if os.path.normpath(dest) in conflicts:
+                    line += "   " + _("(already exists)")
+                lines.append("<tt>" + esc(line) + "</tt>")
+            for dk, base in plan["diff_base_dirs_by_drive"].items():
+                lines.append(
+                    "<small>"
+                    + esc(
+                        _("{dk}: differential base = {base}").format(dk=dk, base=base)
+                    )
+                    + "</small>"
+                )
+            if conflicts:
+                lines.append(
+                    "<b>"
+                    + esc(
+                        _(
+                            "A destination folder with this name already exists: please choose a different name."
+                        )
+                    )
+                    + "</b>"
+                )
+        label.set_markup("\n".join(lines))
 
-    def get_differential_backup_selection(self):
-        """Return (candidate_dict_or_None, error_message_or_None).
-
-        Full Backup -> (None, None). Differential -> the selected candidate, or
-        an actionable error when no base is selected or the base has no
-        `.rzbhash` at all yet (a partially indexed base is allowed: its
-        unindexed partitions are saved as full, as shown in the preview).
-        """
-        checkbutton = getattr(self, "diff_checkbutton", None)
-        if checkbutton is None or not checkbutton.get_active():
-            return None, None
-        candidate = self._get_selected_differential_candidate()
-        if candidate is None:
-            return None, _(
-                "Differential Backup is selected, but no full base backup is selected.\n\nSelect a full backup from the list (or use Browse...), or choose Full Backup."
+    def _backup_choice_lines(self):
+        """[(drive_key, description)] of the confirmed Step 4 choices (Step 7)."""
+        choices = getattr(self, "bset_confirmed_choices", None)
+        if not choices:
+            return []
+        lines = []
+        for dk in self._get_backup_drive_keys():
+            choice = choices.get(dk) or {"action": "new_full"}
+            entry = find_backup_set_entry(
+                (getattr(self, "bset_entries_by_drive", None) or {}).get(dk),
+                choice.get("set_dir"),
             )
-        if candidate.get("all_drifted"):
-            drifted_map = ", ".join(
-                "{old} -> {new}".format(old=old or "?", new=dk)
-                for dk, old in (candidate.get("drifted_drives") or {}).items()
-            )
-            return None, _(
-                "This backup was saved when the drive had a different device name ({mapping}).\n\nDifferential backup requires matching partition names. Choose Full Backup, or reboot if your drives enumerated in a different order."
-            ).format(mapping=drifted_map)
-        if not candidate.get("has_any_bhash", True):
-            return None, _(
-                "The selected backup does not have a differential base index (Info-bhash-*.rzbhash) yet.\n\nClick 'Build Base Index (.rzbhash)...' on this screen to generate it now (read-only on your original backup), or choose Full Backup."
-            )
-        return candidate, None
-
-    def _apply_backup_mode_folder_name(self, is_differential):
-        """Use "-diff-seekzilla" instead of the default "-img-seekzilla" folder suffix."""
-        parent_dir = getattr(self, "backup_parent_dir", None)
-        folder_name = getattr(self, "backup_folder_name", None)
-        if parent_dir is None or folder_name is None:
-            return
-        new_name = folder_name
-        if is_differential and folder_name.endswith(SEEKZILLA_FULL_FOLDER_SUFFIX):
-            new_name = (
-                folder_name[: -len(SEEKZILLA_FULL_FOLDER_SUFFIX)]
-                + SEEKZILLA_DIFF_FOLDER_SUFFIX
-            )
-        dest_dir = os.path.join(parent_dir, new_name)
-        planned_dest_dirs = compute_backup_dest_dirs(dest_dir, self.active_backup_drive_keys)
-        if new_name != folder_name and any(
-            os.path.exists(d) for d in planned_dest_dirs.values()
-        ):
-            # Keep the (already validated) user-chosen name instead.
-            dest_dir = os.path.join(parent_dir, folder_name)
-            planned_dest_dirs = compute_backup_dest_dirs(
-                dest_dir, self.active_backup_drive_keys
-            )
-        self.dest_dir = dest_dir
-        self.dest_dirs_by_drive = planned_dest_dirs
+            lines.append((dk, backup_set_choice_description(choice, entry)))
+        return lines
 
     def get_backup_mode_markup(self):
-        """Pango markup line describing the full / differential backup mode."""
-        heading = GObject.markup_escape_text(_("Backup Mode:"))
+        """Pango markup describing every drive's backup mode (Backup Step 7)."""
+        esc = GObject.markup_escape_text
+        heading = esc(_("Backup Mode:"))
         selection = getattr(self, "diff_selection", None)
         compression_format = (getattr(self, "compression_dict", None) or {}).get("format")
-        if selection is None:
-            if compression_format in ("zstd", "gzip"):
-                mode = _("Full (Seekable Index + 1 MiB Block-Hash)")
+        indexed = compression_format in ("zstd", "gzip")
+        choice_lines = self._backup_choice_lines()
+        if choice_lines:
+            rendered = []
+            for dk, desc in choice_lines:
+                if desc.startswith("New backup-set folder") and indexed:
+                    desc += " · " + _("Seekable Index + 1 MiB Block-Hash")
+                rendered.append(desc if len(choice_lines) == 1 else dk + ": " + desc)
+            if len(rendered) == 1:
+                text = "<b>" + heading + "</b> " + esc(rendered[0])
             else:
-                mode = _("Full")
-            return "<b>" + heading + "</b> " + GObject.markup_escape_text(mode)
-        base_names = []
-        for dk, path in (selection.get("base_dirs_by_drive") or {}).items():
-            base_names.append(
-                (dk + ": " if len(selection.get("base_dirs_by_drive")) > 1 else "")
-                + os.path.basename(os.path.normpath(path))
-            )
-        mode = _("Differential (Base: {base})").format(base=", ".join(base_names))
-        text = "<b>" + heading + "</b> " + GObject.markup_escape_text(mode)
-        if selection.get("missing_drives"):
-            text += "\n" + GObject.markup_escape_text(
-                _("No base image for: {drives} (full backup)").format(
-                    drives=", ".join(selection["missing_drives"])
+                text = "<b>" + heading + "</b>\n" + "\n".join(
+                    "    " + esc(line) for line in rendered
                 )
+        elif selection is None:
+            mode = _("Full (Seekable Index + 1 MiB Block-Hash)") if indexed else _("Full")
+            return "<b>" + heading + "</b> " + esc(mode)
+        else:
+            base_dirs = selection.get("base_dirs_by_drive") or {}
+            base_names = [
+                (dk + ": " if len(base_dirs) > 1 else "")
+                + os.path.basename(os.path.normpath(path))
+                for dk, path in base_dirs.items()
+            ]
+            text = "<b>" + heading + "</b> " + esc(
+                _("Differential (Base: {base})").format(base=", ".join(base_names))
             )
-        if compression_format not in ("zstd", "gzip"):
-            text += "\n" + GObject.markup_escape_text(
+        if selection is None:
+            return text
+        if not indexed:
+            text += "\n" + esc(
                 _(
                     "Differential backup requires zstd or gzip compression; partitions will be saved as full images."
                 )
             )
-        else:
-            try:
-                preview = self.get_differential_partition_preview(selection)
-            except Exception:
-                traceback.print_exc()
-                preview = None
-            if preview is not None:
-                text += (
-                    "\n<b>"
-                    + GObject.markup_escape_text(_("Per-partition plan:"))
-                    + "</b>\n<tt>"
-                    + GObject.markup_escape_text(preview["summary_text"])
-                    + "</tt>"
-                )
+            return text
+        try:
+            preview = self.get_differential_partition_preview(selection)
+        except Exception:
+            traceback.print_exc()
+            preview = None
+        if preview is not None:
+            text += (
+                "\n<b>"
+                + esc(_("Per-partition plan (differential drives):"))
+                + "</b>\n<tt>"
+                + esc(preview["summary_text"])
+                + "</tt>"
+            )
         return text
 
     def confirm_backup_configuration(self):
@@ -4078,8 +5569,22 @@ class Handler:
         destination_drive_msg = _("Destination drive")
         restoring_following_partition_msg = _("Restoring the following partitions")
 
+        # SeekZilla v2.3: name the recovery point of a multi-point backup set.
+        recovery_point_line = ""
+        point = getattr(self, "selected_recovery_point", None)
+        if point is not None and point.get("key") == self.selected_image_absolute_path:
+            recovery_point_line = (
+                "\n<b>"
+                + _("Recovery point")
+                + "</b> "
+                + GObject.markup_escape_text(
+                    recovery_point_summary(point)
+                    + " · "
+                    + recovery_point_folder_text(point)
+                )
+            )
         text_to_display = f"""
-<b>{source_image_heading}</b> {source_image_absolute_path}
+<b>{source_image_heading}</b> {source_image_absolute_path}{recovery_point_line}
 <b>{destination_drive_msg}</b> {destination_drive_description}
 
 <b>{restoring_following_partition_msg}</b>:

@@ -45,6 +45,8 @@ from gi.repository import GLib, GdkPixbuf  # noqa: E402
 class ImageFolderQuery:
     def __init__(self, builder, image_list_store):
         self.image_dict = {}
+        self.top_level_image_keys = []
+        self.snapshots_by_root_key = {}
         self.ignore_folder_set = set()
         # Relying on CPython GIL to communicate between threads.
         self.failed_to_read_image_dict = {}
@@ -156,7 +158,14 @@ class ImageFolderQuery:
         )
         self.image_list_store.clear()
         traceback_messages = ""
-        for key in self.image_dict.keys():
+        keys_to_display = (
+            list(self.top_level_image_keys)
+            if self.top_level_image_keys
+            else list(self.image_dict.keys())
+        )
+        for key in keys_to_display:
+            if key not in self.image_dict:
+                continue
             try:
                 image = self.image_dict[key]
                 format = image.image_format
@@ -170,6 +179,20 @@ class ImageFolderQuery:
                     lock_icon = self.icon_pixbufs["padlock"]
                 else:
                     lock_icon = None
+                points = self.snapshots_by_root_key.get(key) or []
+                display_timestamp = str(image.last_modified_timestamp)
+                display_notes = image.user_notes
+                if len(points) > 1:
+                    latest = points[0]
+                    if latest.get("display_time"):
+                        display_timestamp = latest["display_time"]
+                    # Short: the Description column is a fixed 100 px (Glade);
+                    # the time of the newest point is in "Last modified" and
+                    # the full timeline in the Recovery Point panel below.
+                    tag = _("[{count} points]").format(count=len(points))
+                    display_notes = (
+                        (tag + " " + display_notes).strip() if display_notes else tag
+                    )
                 self.image_list_store.append(
                     [
                         key,
@@ -179,8 +202,8 @@ class ImageFolderQuery:
                         self.icon_pixbufs[format],
                         image.enduser_filename,
                         image.enduser_readable_size,
-                        str(image.last_modified_timestamp),
-                        image.user_notes,
+                        display_timestamp,
+                        display_notes,
                         image.get_enduser_friendly_partition_description(),
                     ]
                 )
@@ -189,7 +212,7 @@ class ImageFolderQuery:
                 traceback_messages += image.enduser_filename + ":\n" + tb + "\n\n"
 
         # Highlight first image if there is only 1 image.
-        if len(self.image_dict.keys()) == 1:
+        if len(keys_to_display) == 1:
             self.builder.get_object(
                 "restore_image_selection_treeselection"
             ).select_path(0)
@@ -442,6 +465,8 @@ class ImageFolderQuery:
                         )
                 for key in temp_image_dict.keys():
                     self.image_dict[key] = temp_image_dict[key]
+                    if key not in self.top_level_image_keys:
+                        self.top_level_image_keys.append(key)
         except Exception:
             print("Failed to read: " + absolute_path)
             tb = traceback.format_exc()
@@ -449,11 +474,167 @@ class ImageFolderQuery:
             traceback.print_exc()
         return is_image
 
+    def _scan_backup_set_snapshots(self, root_dir, root_folder_name, root_keys):
+        """Scan `<root_dir>/snapshots/*/` for SeekZilla point-in-time recovery snapshots."""
+        import backup_set as _bs
+
+        # A symlinked `snapshots` (e.g. pointing at the parent folder) is ignored.
+        snap_root = _bs.snapshots_root(root_dir)
+        if snap_root is None:
+            return
+        # Only Clonezilla-format roots stored directly in `root_dir` own snapshots
+        # (never a QEMU/other image file that happens to sit beside them).
+        root_parts = os.path.normpath(join(root_dir, "parts"))
+        root_keys = [
+            k
+            for k in root_keys
+            if isinstance(self.image_dict.get(k), ClonezillaImage)
+            and os.path.normpath(self.image_dict[k].absolute_path) == root_parts
+        ]
+        if not root_keys:
+            return
+        try:
+            snap_names = sorted(os.listdir(snap_root))
+        except OSError:
+            return
+
+        # Collect snapshot ClonezillaImage objects grouped by short disk node
+        snap_images_by_disk = {}
+        all_snap_entries = []
+        for sname in snap_names:
+            if self.is_stop_requested():
+                break
+            sdir = join(snap_root, sname)
+            if not isdir(sdir) or os.path.islink(sdir):
+                continue
+            sparts = join(sdir, "parts")
+            if not isfile(sparts):
+                continue
+            enduser_snap_name = root_folder_name + " / " + sname
+            try:
+                GLib.idle_add(
+                    self.please_wait_popup.set_secondary_label_text,
+                    _("Scanning snapshot: {filename}").format(filename=enduser_snap_name),
+                )
+                snap_dict = ClonezillaImage.get_clonezilla_image_dict(
+                    sparts, enduser_snap_name
+                )
+            except Exception:
+                traceback.print_exc()
+                continue
+            for skey, simg in snap_dict.items():
+                self.image_dict[skey] = simg
+                disk_node = getattr(simg, "short_disk_device_node", None)
+                snap_images_by_disk.setdefault(disk_node, []).append((skey, simg, sdir, sname))
+                all_snap_entries.append((skey, simg, sdir, sname))
+
+        if not all_snap_entries:
+            return
+
+        def _make_point_entry(img_key, img_obj, img_dir, folder_name, is_root):
+            sort_ts, disp_time = _bs._dir_timestamp_and_display(img_dir, folder_name)
+            is_diff = bool(getattr(img_obj, "is_rzdiff_image", False))
+            raw_notes = ""
+            notes_path = join(img_dir, "rescuezilla.description.txt")
+            if isfile(notes_path):
+                try:
+                    with open(notes_path, "r", encoding="utf-8", errors="replace") as fh:
+                        raw_notes = " ".join(fh.read().strip().split())
+                except OSError:
+                    raw_notes = ""
+            base_real = None
+            base_suggested = None
+            if is_diff and isinstance(getattr(img_obj, "rzdiff_manifest", None), dict):
+                binfo = img_obj.rzdiff_manifest.get("base_image") or {}
+                rel = binfo.get("relative_path")
+                base_suggested = binfo.get("suggested_dir_name")
+                if rel:
+                    cand = os.path.normpath(join(img_dir, rel))
+                    if isdir(cand):
+                        base_real = os.path.realpath(cand)
+                if base_real is None and base_suggested:
+                    cand = os.path.normpath(join(os.path.dirname(img_dir), base_suggested))
+                    if isdir(cand):
+                        base_real = os.path.realpath(cand)
+            # Interrupted / failed points stay listed but are flagged (one
+            # listdir per point; same rules as the Backup Step 4 scan).
+            try:
+                complete, incomplete_reason = _bs.check_point_completeness(
+                    img_dir, is_root=is_root
+                )
+            except Exception:
+                traceback.print_exc()
+                complete, incomplete_reason = True, ""
+            return {
+                "key": img_key,
+                "image": img_obj,
+                "dir": img_dir,
+                "complete": complete,
+                "incomplete_reason": incomplete_reason,
+                "realpath": os.path.realpath(img_dir),
+                "name": folder_name,
+                "kind": "diff" if is_diff else "full",
+                "is_root": is_root,
+                "sort_ts": sort_ts,
+                "display_time": disp_time or str(getattr(img_obj, "last_modified_timestamp", "")),
+                "size_str": str(getattr(img_obj, "enduser_readable_size", "")),
+                "notes": raw_notes,
+                "has_warnings": bool(getattr(img_obj, "warning_dict", None)),
+                "base_realpath": base_real,
+                "base_suggested": base_suggested,
+                "base_label": "Initial Full" if is_root else "Standalone Full",
+                "base_missing": False,
+            }
+
+        for rkey in root_keys:
+            rimg = self.image_dict.get(rkey)
+            if rimg is None:
+                continue
+            rdisk = getattr(rimg, "short_disk_device_node", None)
+            matching_snaps = (
+                snap_images_by_disk.get(rdisk, [])
+                if len(root_keys) > 1
+                else all_snap_entries
+            )
+            if not matching_snaps:
+                continue
+            points = [
+                _make_point_entry(rkey, rimg, root_dir, root_folder_name, is_root=True)
+            ]
+            for skey, simg, sdir, sname in matching_snaps:
+                points.append(
+                    _make_point_entry(skey, simg, sdir, sname, is_root=False)
+                )
+            points.sort(key=_bs.timeline_sort_key, reverse=True)
+            by_real = {p["realpath"]: p for p in points}
+            for p in points:
+                if p["kind"] == "diff":
+                    breal = p.get("base_realpath")
+                    bpt = by_real.get(breal) if breal else None
+                    if bpt is not None:
+                        p["base_label"] = (
+                            "Initial Full ({t})".format(t=bpt["display_time"])
+                            if bpt["is_root"] and bpt["display_time"]
+                            else ("Initial Full" if bpt["is_root"] else (
+                                "{t} Full".format(t=bpt["display_time"])
+                                if bpt["display_time"]
+                                else bpt["name"]
+                            ))
+                        )
+                        p["base_missing"] = False
+                    else:
+                        p["base_label"] = p.get("base_suggested") or "?"
+                        p["base_missing"] = breal is None
+            self.snapshots_by_root_key[rkey] = points
+
     def scan_image_directory(self):
         self.image_dict.clear()
+        self.top_level_image_keys.clear()
+        self.snapshots_by_root_key.clear()
         self.ignore_folder_set.clear()
         self.failed_to_read_image_dict.clear()
         exception_tracebacks: Dict[str, str] = {}
+        query_root_keys = []
         try:
             # list files and directories
             for filename in os.listdir(self.query_path):
@@ -463,7 +644,9 @@ class ImageFolderQuery:
                 print("Scanning " + abs_base_scan_path)
                 if isfile(abs_base_scan_path):
                     print("Scanning file " + abs_base_scan_path)
+                    keys_before_file = len(self.top_level_image_keys)
                     self.scan_file(abs_base_scan_path, filename)
+                    query_root_keys += self.top_level_image_keys[keys_before_file:]
                 elif isdir(abs_base_scan_path):
                     GLib.idle_add(
                         self.please_wait_popup.set_secondary_label_text,
@@ -479,6 +662,7 @@ class ImageFolderQuery:
                             traceback.format_exc()
                         )
 
+                    keys_before = len(self.top_level_image_keys)
                     for subdir_filename in subdir_list:
                         if self.is_stop_requested():
                             break
@@ -492,6 +676,26 @@ class ImageFolderQuery:
                                 exception_tracebacks[absolute_path] = (
                                     traceback.format_exc()
                                 )
+                    new_root_keys = self.top_level_image_keys[keys_before:]
+                    if new_root_keys and not self.is_stop_requested():
+                        try:
+                            self._scan_backup_set_snapshots(
+                                abs_base_scan_path, filename, new_root_keys
+                            )
+                        except Exception:
+                            traceback.print_exc()
+            # The selected folder may itself be a Backup-Set root (user browsed
+            # into it): its `snapshots/*/` are then 2 levels deep, so scan them too.
+            if query_root_keys and not self.is_stop_requested():
+                try:
+                    abs_query = os.path.abspath(self.query_path)
+                    self._scan_backup_set_snapshots(
+                        abs_query,
+                        os.path.basename(os.path.normpath(abs_query)),
+                        query_root_keys,
+                    )
+                except Exception:
+                    traceback.print_exc()
         except Exception:
             exception_tracebacks[self.query_path] = traceback.format_exc()
         if len(exception_tracebacks) > 0:

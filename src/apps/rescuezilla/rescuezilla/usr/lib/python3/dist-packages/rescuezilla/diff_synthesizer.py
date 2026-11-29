@@ -779,7 +779,9 @@ def _copy_metadata_tree(src_dir: Path, dst_dir: Path, staging: Path, *, top_leve
     """
     skipped: List[str] = []
     for name in sorted(os.listdir(src_dir)):
-        if top_level and _df.is_diff_artifact_filename(name):
+        if top_level and (
+            _df.is_diff_artifact_filename(name) or name == "snapshots"
+        ):
             continue
         src = Path(src_dir) / name
         dst = Path(dst_dir) / name

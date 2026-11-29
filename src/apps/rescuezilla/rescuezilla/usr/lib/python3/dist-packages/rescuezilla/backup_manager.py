@@ -613,6 +613,65 @@ def _read_base_disk(base_dir):
         return None
 
 
+BACKUP_SET_SNAPSHOTS_DIRNAME = "snapshots"
+
+
+def _is_backup_set_root(path):
+    """A SeekZilla Backup-Set root is a Clonezilla-format image folder (`parts`)."""
+    return os.path.isdir(path) and os.path.isfile(os.path.join(path, "parts"))
+
+
+def _is_literal_backup_set_snapshot_dir(norm):
+    parent = os.path.dirname(norm)
+    return (
+        os.path.basename(parent) == BACKUP_SET_SNAPSHOTS_DIRNAME
+        and _is_backup_set_root(os.path.dirname(parent))
+    )
+
+
+def is_backup_set_snapshot_dir(path):
+    """True for `<set_root>/snapshots/<name>` (whether or not `<name>` exists yet).
+
+    Checked on the literal path AND on the real location of its parent, so a
+    symbolic link such as `link -> <set>/snapshots` is recognised too.
+    """
+    norm = os.path.normpath(os.path.abspath(path))
+    if _is_literal_backup_set_snapshot_dir(norm):
+        return True
+    real = os.path.join(os.path.realpath(os.path.dirname(norm)), os.path.basename(norm))
+    return real != norm and _is_literal_backup_set_snapshot_dir(real)
+
+
+def prepare_backup_set_snapshot_parent(dest_dir):
+    """Create `<set_root>/snapshots/` before `os.mkdir(<set_root>/snapshots/<snap>)`.
+
+    Only acts when the grandparent of `dest_dir` is an existing backup-set root.
+    Returns None on success / nothing to do, else an error message. A
+    `snapshots` entry that is a symlink or a regular file is refused (never
+    followed), so a backup can not be redirected outside the backup set.
+    """
+    if not is_backup_set_snapshot_dir(dest_dir):
+        return None
+    parent = os.path.dirname(os.path.normpath(os.path.abspath(dest_dir)))
+    if is_backup_set_snapshot_dir(os.path.dirname(parent)) or is_backup_set_snapshot_dir(
+        os.path.realpath(os.path.dirname(parent))
+    ):
+        # `<set>/snapshots/<point>/snapshots/<x>`: a point never owns snapshots
+        # (no scan would ever find them).
+        return (
+            "Refusing to write into " + parent + ": "
+            + os.path.dirname(parent) + " is a recovery point of a backup set, not a backup-set folder."
+        )
+    if os.path.islink(parent) or (os.path.lexists(parent) and not os.path.isdir(parent)):
+        return "Refusing to write into " + parent + ": it is a symbolic link or not a folder."
+    try:
+        os.mkdir(parent)
+    except FileExistsError:
+        if os.path.islink(parent) or not os.path.isdir(parent):
+            return "Refusing to write into " + parent + ": it is a symbolic link or not a folder."
+    return None
+
+
 def build_rzdiff_manifest(dest_dir, base_dir, partitions, full_partitions=None):
     """Build the Info-rzdiff-manifest.json dict (diff entries + full fallbacks).
 
@@ -1367,7 +1426,19 @@ class BackupManager:
         self.at_least_one_non_fatal_error = False
         self.failed_partition_count = 0
         self.succeeded_partition_count = 0
-        self._reset_rzdiff_state()
+        refusal = self._reset_rzdiff_state()
+        if refusal:
+            # Fail before anything is created (no mkdir, no Logger).
+            self.summary_message_lock = threading.Lock()
+            # The reason travels as `message` (shown once in the summary,
+            # also in the multi-drive batch summary).
+            self.summary_message = ""
+            self.ui_manager.completed_operation(
+                callable_fn=self.completed_backup,
+                succeeded=False,
+                message=refusal,
+            )
+            return False, refusal
         # Clear proc dictionary under lock
         with self._proc_lock:
             self.proc.clear()
@@ -1397,6 +1468,12 @@ class BackupManager:
         )
         try:
             print("mkdir " + self.dest_dir)
+            # SeekZilla Backup-Set: `<set_root>/snapshots/` is created on demand
+            # (only below an existing image folder); `dest_dir` itself is still
+            # created atomically and must not exist yet.
+            snapshot_parent_error = prepare_backup_set_snapshot_parent(self.dest_dir)
+            if snapshot_parent_error:
+                raise OSError(snapshot_parent_error)
             os.mkdir(self.dest_dir)
         except Exception:
             tb = traceback.format_exc()
@@ -2655,20 +2732,41 @@ class BackupManager:
         """Reset per-drive differential bookkeeping (called at each do_backup)."""
         self.diff_base_dir = getattr(self, "diff_base_dir", None) or None
         dest_dir = getattr(self, "dest_dir", None)
+        refusal = None
         if self.diff_base_dir and dest_dir:
             base_real = os.path.realpath(self.diff_base_dir)
             dest_real = os.path.realpath(dest_dir)
-            if base_real == dest_real or dest_real.startswith(base_real + os.sep):
-                # Never write a differential backup into (or below) its own base.
-                print(
+            # Never overwrite the base itself; inside base_real only a direct
+            # child of `<base>/snapshots/` (SeekZilla Backup-Set layout) is allowed,
+            # and only when the base is a backup-set ROOT (never a snapshot such
+            # as `<set>/snapshots/F-full/snapshots/X`, which nothing would find).
+            allowed_snapshot_parent = os.path.join(
+                base_real, BACKUP_SET_SNAPSHOTS_DIRNAME
+            )
+            is_valid_snapshot_child = (
+                os.path.dirname(dest_real) == allowed_snapshot_parent
+                and os.path.basename(dest_real) not in ("", ".", "..")
+                and not is_backup_set_snapshot_dir(base_real)
+            )
+            if base_real == dest_real or (
+                dest_real.startswith(base_real + os.sep) and not is_valid_snapshot_child
+            ):
+                refusal = (
                     "Refusing differential backup: destination "
                     + dest_dir
-                    + " is inside base "
+                    + " is inside its base "
                     + self.diff_base_dir
+                    + ". Nothing was written. Choose a backup-set folder (not a folder "
+                    "inside it) as the destination and try again."
                 )
+                print(refusal)
                 self.diff_base_dir = None
         self.rzdiff_partitions = collections.OrderedDict()
         self.rzdiff_full_partitions = collections.OrderedDict()
+        # The caller must FAIL the backup when this is set: the user asked
+        # for a differential backup, never silently save a full one instead.
+        self.rzdiff_refusal_message = refusal
+        return refusal
 
     def _add_summary(self, text: str):
         with self.summary_message_lock:
@@ -3453,6 +3551,20 @@ class BackupManager:
             if self._single_backup_completed:
                 return
             self._single_backup_completed = True
+        if succeeded and not self.is_cloning and getattr(self, "requested_stop", False):
+            # A cancel that arrives after the last partition finished: report it
+            # as cancelled. Info-img-id.txt is not written (the closing steps
+            # after the stop request are not guaranteed), so the message must
+            # match: this recovery point is incomplete.
+            succeeded = False
+            message = (
+                (message + "\n" if message else "")
+                + _("User requested operation to stop.")
+                + " "
+                + _(
+                    "This backup point is incomplete: it is kept, marked incomplete, and never used as a differential base."
+                )
+            )
         callback_succeeded = succeeded
         try:
             self.ui_manager.update_progress_status(message="")
@@ -3519,7 +3631,15 @@ class BackupManager:
                 self.populate_summary_page()
 
                 # Clonezilla writes a file named "Info-img-id.txt" which contains a sha512sum of the clonezilla-img log file.
-                self._finalize_clonezilla_img_and_id(write_img_id=bool(succeeded))
+                # SeekZilla: like the multi-drive flow, only after EVERY partition
+                # was saved and nothing was cancelled. "Succeeded with some errors"
+                # (a failed partition) leaves no marker, so backup_set.py never
+                # uses this folder as a differential base.
+                self._finalize_clonezilla_img_and_id(
+                    write_img_id=bool(succeeded)
+                    and int(getattr(self, "failed_partition_count", 0) or 0) == 0
+                    and not getattr(self, "requested_stop", False)
+                )
             elif self.logger:
                 self.logger.close()
                 self.logger = None

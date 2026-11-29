@@ -1637,7 +1637,7 @@ class Step4HandlerWorkflowTest(unittest.TestCase):
                     idle_add=lambda fn, *args: self.idle.append((fn, args))
                 ),
                 "Pango": types.SimpleNamespace(
-                    EllipsizeMode=types.SimpleNamespace(END="end", MIDDLE="middle"),
+                    EllipsizeMode=types.SimpleNamespace(END="end", MIDDLE="middle", START="start"),
                     WrapMode=types.SimpleNamespace(WORD_CHAR="wc"),
                 ),
                 "threading": types.SimpleNamespace(Event=threading.Event, Thread=_DeferredThread),

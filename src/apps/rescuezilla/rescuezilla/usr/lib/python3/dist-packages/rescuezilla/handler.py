@@ -1003,8 +1003,8 @@ def find_backup_set_entry(entries, set_dir):
 
 SEEKZILLA_BSET_CARDS_MIN_HEIGHT = 140
 # Recovery point grid: column -> (minimum width in characters, ellipsize mode)
-# for the columns that shrink first (2 = Base, 4 = Folder, 5 = Notes).
-SEEKZILLA_RP_ELLIPSIZED_COLUMNS = {2: (12, "END"), 4: (12, "MIDDLE"), 5: (6, "END")}
+# for the columns that shrink first (4 = Folder, 5 = Notes); Base must stay readable.
+SEEKZILLA_RP_ELLIPSIZED_COLUMNS = {4: (10, "START"), 5: (6, "END")}  # Base (2) is never cut
 
 
 def backup_set_diff_disabled_reason(entry):
@@ -1255,6 +1255,13 @@ def recovery_point_folder_text(point):
     if (point or {}).get("is_root"):
         return _("folder root")
     return "snapshots/" + str((point or {}).get("name") or "?")
+
+
+def recovery_point_folder_cell_text(point):
+    """Short Folder cell of the panel: the point's own folder name (full path in tooltip)."""
+    if (point or {}).get("is_root"):
+        return _("folder root")
+    return str((point or {}).get("name") or "?")
 
 
 def recovery_point_data_bytes(point_dir):
@@ -3610,6 +3617,16 @@ class Handler:
                 "changed", lambda _sel, m=mode: self.refresh_recovery_point_panel(m)
             )
         self._init_recovery_point_fit(panel)
+        # Keep the selected point visible whenever the list's page size or
+        # content height changes (first display, the 720p fit shrinking the
+        # list, a window resize). Real GTK only.
+        if hasattr(scrolled, "get_vadjustment"):
+            try:
+                scrolled.get_vadjustment().connect(
+                    "changed", lambda _adj, m=mode: self._queue_recovery_point_scroll(m)
+                )
+            except Exception:
+                traceback.print_exc()
         return panel
 
     def _init_recovery_point_fit(self, panel):
@@ -3848,7 +3865,7 @@ class Handler:
         panel["scrolled"].set_visible(True)
 
         grid = Gtk.Grid()
-        grid.set_column_spacing(18)
+        grid.set_column_spacing(12)
         grid.set_row_spacing(1)
         headers = (
             _("Point in time"), _("Type"), _("Base"), _("Data"), _("Folder"), _("Notes"),
@@ -3894,13 +3911,13 @@ class Handler:
                     recovery_point_kind_tag(point),
                     recovery_point_base_text(point) or "—",
                     (Utility.human_readable_filesize(size) if size is not None else "?"),
-                    recovery_point_folder_text(point),
+                    recovery_point_folder_cell_text(point),
                     point.get("notes") or "",
                 ]
                 grid.attach(radio, 0, row, 1, 1)
                 for col, text in enumerate(cells, start=1):
                     cell = Gtk.Label()
-                    cell.set_tooltip_text(text)
+                    cell.set_tooltip_text(point.get("dir") or text if col == 4 else text)
                     if (col == 2 and point.get("base_missing")) or (
                         col == 1 and not recovery_point_is_complete(point)
                     ):
@@ -3930,16 +3947,37 @@ class Handler:
         box.pack_start(grid, False, False, 0)
         grid.show_all()
         self._update_recovery_point_hint(mode)
+        # The new rows are not allocated yet: scroll once they are (and again
+        # after every later allocation, e.g. a window resize).
+        if hasattr(grid, "get_allocated_height"):
+            try:
+                grid.connect("size-allocate", lambda *_a, m=mode: self._queue_recovery_point_scroll(m))
+            except Exception:
+                traceback.print_exc()
+        self._queue_recovery_point_scroll(mode)
+
+    def _queue_recovery_point_scroll(self, mode):
+        panel = (getattr(self, "rp_panels", None) or {}).get(mode)
+        if not panel or panel.get("scroll_pending"):
+            return
+        panel["scroll_pending"] = True
         try:
             GLib.idle_add(self._scroll_recovery_point_into_view, mode)
         except Exception:
+            panel["scroll_pending"] = False
             traceback.print_exc()
 
     def _scroll_recovery_point_into_view(self, mode):
-        """Scroll the point list so the selected row is visible (real GTK only)."""
+        """Scroll the point list so the selected row is visible (real GTK only).
+
+        Does nothing until the selected row has a real allocation: running
+        before that (right after a rebuild, or before the 720p fit shrinks
+        the list) used to judge the row visible and never scroll.
+        """
         panel = (getattr(self, "rp_panels", None) or {}).get(mode)
         if not panel:
             return False
+        panel["scroll_pending"] = False
         radio = (panel.get("radios") or {}).get(panel.get("selected_key"))
         scrolled = panel.get("scrolled")
         if radio is None or scrolled is None or not hasattr(scrolled, "get_vadjustment"):
@@ -3951,6 +3989,8 @@ class Handler:
                 return False
             y = coords[1]
             height = radio.get_allocated_height()
+            if height <= 1 or y < 0 or not radio.get_mapped():
+                return False  # not allocated yet: "size-allocate" queues us again
             adj = scrolled.get_vadjustment()
             top, page = adj.get_value(), adj.get_page_size()
             if y < top:

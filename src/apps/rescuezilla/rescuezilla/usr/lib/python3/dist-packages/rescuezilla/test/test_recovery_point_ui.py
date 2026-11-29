@@ -180,7 +180,7 @@ class RecoveryPointUiTest(unittest.TestCase):
                 "GObject": types.SimpleNamespace(markup_escape_text=lambda s: s),
                 "GLib": types.SimpleNamespace(idle_add=lambda fn, *args: fn(*args)),
                 "Pango": types.SimpleNamespace(
-                    EllipsizeMode=types.SimpleNamespace(END="end", MIDDLE="middle"),
+                    EllipsizeMode=types.SimpleNamespace(END="end", MIDDLE="middle", START="start"),
                     WrapMode=types.SimpleNamespace(WORD_CHAR="wc"),
                 ),
                 "threading": threading,
@@ -482,9 +482,10 @@ class RecoveryPointUiTest(unittest.TestCase):
         self.assertEqual([cell(2, r) for r in range(1, 5)],
                          ["Base: 2026-12-01 09:00 Full", "—",
                           "Base: Initial Full (2026-11-20 10:00)", "—"])
+        # Folder column: the point's own folder name only (full path in the tooltip).
         self.assertEqual([cell(4, r) for r in range(1, 5)],
-                         ["snapshots/2026-12-05-1400-diff", "snapshots/2026-12-01-0900-full",
-                          "snapshots/2026-11-25-1830-diff", "folder root"])
+                         ["2026-12-05-1400-diff", "2026-12-01-0900-full",
+                          "2026-11-25-1830-diff", "folder root"])
         self.assertEqual(cell(5, 1), "weekly")
         self.assertEqual(cell(5, 4), "initial install")
         self.assertTrue(all(cell(3, r).endswith(("KB", "MB", "B")) for r in range(1, 5)))
@@ -794,7 +795,12 @@ class RecoveryPointHelpersTest(unittest.TestCase):
         self.assertEqual(ns["default_recovery_point_key"]([diff], prefer_full=True), "d")
         self.assertIsNone(ns["default_recovery_point_key"]([]))
         # Base / Folder / Notes shrink (ellipsize) instead of a horizontal scrollbar.
-        self.assertEqual(sorted(ns["SEEKZILLA_RP_ELLIPSIZED_COLUMNS"]), [2, 4, 5])
+        # Folder / Notes shrink (ellipsize) instead of a horizontal scrollbar;
+        # Base (column 2) is never cut so the base time stays readable.
+        self.assertEqual(sorted(ns["SEEKZILLA_RP_ELLIPSIZED_COLUMNS"]), [4, 5])
+        self.assertEqual(ns["recovery_point_folder_cell_text"](full), "x-full")
+        self.assertEqual(ns["recovery_point_folder_cell_text"](root), "folder root")
+        self.assertEqual(ns["recovery_point_folder_text"](full), "snapshots/x-full")
         latest = ns["recovery_point_latest_key"]
         self.assertEqual(latest([dict(diff, complete=False), full, root]), "f")
         self.assertEqual(latest([diff, full]), "d")
